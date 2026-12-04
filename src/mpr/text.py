@@ -37,15 +37,23 @@ def content_tokens(text: object) -> set[str]:
 _NAME_CUT = re.compile(r",| - | \| |\(|\[| with | for | by |:| – ", re.IGNORECASE)
 
 
-def short_name(name: str, max_words: int = 6) -> str:
+def short_name(name: str, min_words: int = 4, max_words: int = 8) -> str:
     """What a shopper would type: the head of a long Amazon title.
 
-    "KidKraft Wooden Espresso Smoothie Set with Pretend Fruits & Vegetables Play Food"
-    -> "KidKraft Wooden Espresso Smoothie Set"
+    Cut at the first separator that leaves at least `min_words` words, so brand-first titles
+    keep the part that tells products apart:
+    "KidKraft Wooden Espresso Smoothie Set with Pretend Fruits ..." -> "KidKraft Wooden Espresso Smoothie Set"
+    "Buffalo Games - New York Twilight - 300 Large Piece ..."       -> "Buffalo Games - New York Twilight"
     """
-    head = _NAME_CUT.split(str(name or ""), maxsplit=1)[0].strip()
+    name = str(name or "").strip()
+    head = name
+    for m in _NAME_CUT.finditer(name):
+        candidate = name[: m.start()].strip(" -–:,|")
+        if len(candidate.split()) >= min_words:
+            head = candidate
+            break
     words = head.split()
-    return " ".join(words[:max_words]) if words else str(name or "").strip()
+    return " ".join(words[:max_words]) if words else name
 
 
 def clean(value: object) -> str:

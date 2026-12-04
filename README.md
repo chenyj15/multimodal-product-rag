@@ -68,7 +68,7 @@ git clone https://github.com/chenyj15/multimodal-product-rag.git
 cd multimodal-product-rag
 python3.11 -m venv .venv && source .venv/bin/activate
 make install-light   # everything except torch
-make test            # 66 tests, ~10 s
+make test            # 69 tests, ~10 s
 make run-sample      # build the sample index, run the retrieval benchmark
 make rerun-sample    # skipped: nothing changed
 make broken-demo     # wrong layout -> exit code 3
@@ -84,7 +84,7 @@ committed.
 
 ```bash
 make install         # adds torch + transformers for CLIP
-make download        # needs ~/.kaggle/kaggle.json; or put the CSV from Kaggle in data/raw/
+make download        # needs KAGGLE_API_TOKEN (Kaggle -> Settings -> API); or put the CSV in data/raw/
 make smoke-real      # first 300 rows: checks CLIP, image downloads and the index in minutes
 make real            # full build: ~10k image downloads, CLIP on CPU; timings in the manifest
 make results         # retrieval benchmark + guard calibration -> docs/results/

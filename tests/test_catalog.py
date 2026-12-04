@@ -64,6 +64,16 @@ def test_short_name_is_the_head_of_the_title():
         == "KidKraft Wooden Espresso Smoothie Set"
     )
     assert short_name("Spot It! Card Game, 2-8 players") == "Spot It! Card Game"
+    # brand-first titles: a too-short head is extended to the next separator
+    assert (
+        short_name("Buffalo Games - New York Twilight - 300 Large Piece Jigsaw Puzzle")
+        == "Buffalo Games - New York Twilight"
+    )
+    assert (
+        short_name("The Kids Room by Stupell Yellow Dump Truck with Blue Border Canvas")
+        == "The Kids Room by Stupell Yellow Dump Truck"
+    )
+    assert short_name("LEGO") == "LEGO"
     assert content_tokens("How much does it cost?") == set()
     assert content_tokens("red bamboo longboard") == {"red", "bamboo", "longboard"}
 

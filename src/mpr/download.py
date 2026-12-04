@@ -1,8 +1,12 @@
 """Download the PromptCloud Amazon Product Dataset 2020 from Kaggle.
 
-Needs a Kaggle API token: ~/.kaggle/kaggle.json, or KAGGLE_USERNAME and KAGGLE_KEY.
-Without one, download the zip from the dataset page by hand and put the CSV in data/raw/;
-`find_catalog` picks up any CSV there that has the expected columns.
+Credentials, first match wins:
+    KAGGLE_API_TOKEN          a new-style API token (starts with KGAT_), or a path to a file
+                              holding one; sent as a Bearer token
+    ~/.kaggle/access_token    the same token in a file
+    KAGGLE_USERNAME/KAGGLE_KEY or ~/.kaggle/kaggle.json   legacy username + key
+Without any of them, download the zip from the dataset page by hand and put the CSV in
+data/raw/; `find_catalog` picks up any CSV there that has the expected columns.
 """
 
 from __future__ import annotations
@@ -43,14 +47,26 @@ def find_catalog(raw_dir: Path) -> Path | None:
     return None
 
 
-def _credentials() -> tuple[str, str] | None:
+def _config_dir() -> Path:
+    return Path(os.getenv("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle"))
+
+
+def _auth() -> tuple[dict, tuple[str, str] | None, str] | None:
+    """(headers, basic auth, which credential) or None if there is no credential."""
+    token = os.getenv("KAGGLE_API_TOKEN", "").strip()
+    if token and Path(token).expanduser().is_file():
+        token = Path(token).expanduser().read_text().strip()
+    if not token and (_config_dir() / "access_token").is_file():
+        token = (_config_dir() / "access_token").read_text().strip()
+    if token:
+        return {"Authorization": f"Bearer {token}"}, None, "API token"
     user, key = os.getenv("KAGGLE_USERNAME"), os.getenv("KAGGLE_KEY")
     if user and key:
-        return user, key
-    token = Path(os.getenv("KAGGLE_CONFIG_DIR", Path.home() / ".kaggle")) / "kaggle.json"
-    if token.exists():
-        data = json.loads(token.read_text())
-        return data["username"], data["key"]
+        return {}, (user, key), "KAGGLE_USERNAME/KAGGLE_KEY"
+    legacy = _config_dir() / "kaggle.json"
+    if legacy.is_file():
+        data = json.loads(legacy.read_text())
+        return {}, (data["username"], data["key"]), "kaggle.json"
     return None
 
 
@@ -61,16 +77,21 @@ def download(raw_dir: str | Path) -> Path:
     if existing:
         print(f"skipped download: {existing} already has the catalog layout")
         return existing
-    creds = _credentials()
-    if creds is None:
+    auth = _auth()
+    if auth is None:
         raise DownloadError(
-            "no Kaggle API token. Either put kaggle.json in ~/.kaggle/ (Kaggle -> Settings -> "
-            f"API -> Create New Token), or download the zip from {PAGE} and put the CSV in "
-            f"{raw_dir}/."
+            "no Kaggle credentials. Set KAGGLE_API_TOKEN to your token (Kaggle -> Settings -> "
+            "API), or save it in ~/.kaggle/access_token; or download the zip from "
+            f"{PAGE} and put the CSV in {raw_dir}/."
         )
-    resp = requests.get(API, auth=creds, timeout=300)
+    headers, basic, which = auth
+    resp = requests.get(API, headers=headers, auth=basic, timeout=300)
+    if resp.status_code in (401, 403):
+        raise DownloadError(f"Kaggle rejected the {which} (HTTP {resp.status_code})")
     if resp.status_code != 200:
         raise DownloadError(f"Kaggle returned HTTP {resp.status_code} for {API}")
+    if not resp.content.startswith(b"PK"):
+        raise DownloadError("Kaggle did not return a zip file (check the token)")
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
         for name in zf.namelist():
             if name.lower().endswith(".csv"):

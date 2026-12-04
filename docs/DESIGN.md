@@ -24,7 +24,7 @@ generated from the catalog with a fixed seed, so a reader can rerun all of it.
 | The API reported the requested model (`gpt-4o`) while `gpt-4o-mini` answered | `ChatResponse(model=payload.model, ...)` | `model` is the client that answered |
 | Evaluation: 9 questions scored by keyword match; 3 of them asked about products not in the catalog, so correct refusals scored 0 | `FINAL AVERAGE RESPONSE RELEVANCE SCORE: 0.39` | generated benchmark with gold product + gold value, refusal scored as correct where it is correct (EVALUATION.md) |
 | Embeddings, indexes and the cleaned catalog lived in Drive zips; paths pointed at `/content/drive`, `/opt/miniconda3`, `../clip-output-new` | READMEs | `make real` rebuilds everything from the Kaggle CSV |
-| No tests, no CI; a GitHub token in a notebook | repository | 66 tests, CI on every push, no secrets in the tree |
+| No tests, no CI; a GitHub token in a notebook | repository | 69 tests, CI on every push, no secrets in the tree |
 
 ## 3. Data
 

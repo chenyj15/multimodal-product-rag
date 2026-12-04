@@ -13,9 +13,44 @@ def test_find_catalog_picks_the_file_with_the_layout(built, tmp_path):
 def test_download_without_a_token_explains_what_to_do(tmp_path, monkeypatch):
     monkeypatch.delenv("KAGGLE_USERNAME", raising=False)
     monkeypatch.delenv("KAGGLE_KEY", raising=False)
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
     monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(tmp_path / "nowhere"))
     with pytest.raises(download.DownloadError, match="kaggle.com/datasets/promptcloud"):
         download.download(tmp_path / "raw")
+
+
+@pytest.mark.parametrize("where", ["env", "env_file", "access_token_file"])
+def test_new_style_token_is_sent_as_bearer(built, tmp_path, monkeypatch, where):
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("amazon.csv", built.catalog.read_text(encoding="utf-8"))
+    seen = {}
+
+    class Resp:
+        status_code, content = 200, buf.getvalue()
+
+    def fake_get(url, headers=None, auth=None, timeout=None):
+        seen.update(headers=headers, auth=auth)
+        return Resp()
+
+    cfg = tmp_path / "kaggle"
+    cfg.mkdir()
+    monkeypatch.setenv("KAGGLE_CONFIG_DIR", str(cfg))
+    monkeypatch.delenv("KAGGLE_API_TOKEN", raising=False)
+    if where == "env":
+        monkeypatch.setenv("KAGGLE_API_TOKEN", "KGAT_abc")
+    elif where == "env_file":
+        (tmp_path / "tok").write_text("KGAT_abc\n")
+        monkeypatch.setenv("KAGGLE_API_TOKEN", str(tmp_path / "tok"))
+    else:
+        (cfg / "access_token").write_text("KGAT_abc\n")
+    monkeypatch.setattr(download.requests, "get", fake_get)
+    path = download.download(tmp_path / "raw")
+    assert path.name == "amazon.csv"
+    assert seen == {"headers": {"Authorization": "Bearer KGAT_abc"}, "auth": None}
 
 
 def test_app_renders_and_answers(built, monkeypatch):
