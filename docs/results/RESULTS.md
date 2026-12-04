@@ -117,7 +117,7 @@ Fitted on dev: refuse as many out-of-catalog queries as possible while passing a
 
 ## Photo answers (test split)
 
-A photo of a product the catalog does not carry is about as close to its nearest catalog photo as a second photo of a product it does carry, so a threshold cannot refuse one without refusing the other (table above). The image cosine does predict whether the top match is right: above 0.880 (fitted on dev for >= 80% top-1 precision) an answer is confident; below it the answer is flagged `uncertain_image` and the model is told to present the closest items instead of naming the product.
+A photo of a product the catalog does not carry is about as close to its nearest catalog photo as a second photo of a product it does carry, so a threshold cannot refuse one without refusing the other (table above). The image cosine does predict whether the top match is right: above 0.880 (fitted on dev for >= 80% top-1 precision) an answer is confident; below it the answer is flagged `uncertain_image` and gets a fixed reply instead of the model: the photo may show a product the catalog does not carry, followed by the 3 closest items with prices.
 
 |  |  |
 |---|---|
@@ -130,6 +130,6 @@ A photo of a product the catalog does not carry is about as close to its nearest
 
 | route | n | p50 ms | p95 ms |
 |---|---|---|---|
-| image | 100 | 36.472 | 39.672 |
-| image+text | 100 | 36.969 | 39.631 |
-| text | 100 | 0.428 | 1.630 |
+| image | 100 | 35.543 | 56.231 |
+| image+text | 100 | 36.504 | 40.547 |
+| text | 100 | 0.427 | 1.754 |

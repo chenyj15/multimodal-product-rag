@@ -127,14 +127,32 @@ def test_rule_based_client_end_to_end(assistant, product):
     assert product.price_text.split(" - ")[0] in ans.text
 
 
-def test_photo_below_the_confidence_threshold_is_flagged_uncertain(built):
+def test_uncertain_photo_gets_the_closest_items_reply_without_the_model(built):
     t = built.planted["twins"]
-    fake = FakeClient(replies=[reply("Closest items.", ["P1"])])
+    fake = FakeClient(replies=[])
     th = Thresholds(image_confident_cos=1.01)  # nothing is confident
     a = Assistant(built.index(), fake, thresholds=th)
-    ans = a.ask("What is this?", built.image(t["query_image"]))
-    assert "uncertain_image" in ans.flags
-    assert "does not carry" in fake.calls[0][-1]["content"]
+    ans = a.ask("How much is this?", built.image(t["query_image"]))
+    assert fake.calls == []  # a fixed reply: no model call
+    assert ans.status == "answered" and "uncertain_image" in ans.flags
+    assert ans.text.startswith("This photo doesn't closely match anything")
+    assert len(ans.sources) == 3
+    products = built.index().products.set_index("id")
+    for s in ans.sources:  # every listed item comes with its catalog price
+        price = products.loc[s["id"], "price_text"] or "price not listed"
+        assert f"{products.loc[s['id'], 'name']} ({price})" in ans.text
+
+
+def test_hedged_photo_reply_that_lists_the_right_product_counts_as_hedged(built):
+    from mpr import evaluate
+
+    t = built.planted["twins"]
+    a = Assistant(
+        built.index(), FakeClient(replies=[]), thresholds=Thresholds(image_confident_cos=1.01)
+    )
+    ans = a.ask("How much is this?", built.image(t["query_image"]))
+    item = {"kind": "qa_image_price", "gold_id": t["real_id"]}
+    assert evaluate.grade(item, ans, a.index) == (True, "hedged")
 
 
 def test_text_route_uses_the_fitted_dense_weight(built):

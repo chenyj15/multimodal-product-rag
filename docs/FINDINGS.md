@@ -87,9 +87,10 @@ Under the pass-rate constraint, the photo threshold is 0.663 and refuses 4.5%.
 
 What the cosine does predict is whether the top match is right. Above 0.880 (fitted on dev
 for ≥ 80% precision), Hit@1 is **81.5%**; below it, 26.1%. Only 18.5% of in-catalog
-photos clear that line, and 72.1% of held-out photos fall below it. Answers below the line
-are flagged `uncertain_image`, and the model is told to say the item may not be carried
-and list the closest items.
+photos clear that line, and 72.1% of held-out photos fall below it. A photo below the
+line is flagged `uncertain_image` and gets a fixed reply, not a model answer: "This photo
+doesn't closely match anything in the catalog, so it may show a product we don't carry.
+The closest catalog items are: …", followed by the top 3 with their prices.
 
 ## 5. End to end with a 3B local model
 
@@ -100,24 +101,27 @@ and list the closest items.
 | picture of a named product | 20 | 100% |
 | "Tell me about X", then "How much is it?" | 20 | 100% |
 | named product not in the catalog | 20 | 100% refused |
-| photo + "How much is this?" | 20 | **20%** |
-| photo of a product not in the catalog | 20 | 100% (19 refused, 1 hedged) |
+| photo + "How much is this?" | 20 | **45%** (4 answered by the model, 5 hedged with the right product and price among the 3) |
+| photo of a product not in the catalog | 20 | 100% (7 refused, 13 hedged) |
 
 - **Text questions:** 79 of 80 right. The miss is a faithfulness error: the model shortened
   "Pool Rafts & Inflatable Ride-ons" to "Pool Rafts & Inflatables". The grounding check
   covers prices and URLs, not category names, so it did not catch this.
 - **No made-up details:** no invented prices or links, no invalid JSON, no citation outside
   the context.
-- **Photo questions:** 4 of the 7 confident matches were answered correctly. All 10 flagged
-  uncertain were refused: told the match was uncertain, the 3B model answered "could not
-  find" instead of listing the closest items. Retrieval limits this kind anyway; with
-  perfect hedging, about a quarter of the uncertain photos would have the right product
-  first (§4).
-- **Confidently wrong:** 1 of 40 photo answers named the wrong product without a hedge.
-  This is the failure that started the rewrite: a mixer photo answered as a toy smoothie
-  set.
-- **Latency:** 8.5 s at the median and 12.4 s at the 95th percentile. Almost all of it is
-  the model; retrieval takes under 40 ms.
+- **Confident photo matches:** 7 of the 20. The model answered 4 correctly and refused 2,
+  and 1 named the wrong product. That one is the only confidently wrong answer among 40
+  photo questions (2.5%). It is the failure that started the rewrite: a mixer photo
+  answered as a toy smoothie set.
+- **Uncertain photo matches:** 10 of the 20. All got the fixed reply. 5 list the right
+  product with its price; the other 5 list three wrong items, but say that the match is not
+  close.
+- **Photos refused by the guard:** 3 of the 20 (2 below the image threshold, 1 near-tie).
+- **Before the fixed reply:** in the run before it, the 3B model was told to hedge on the
+  uncertain photos. It refused all 10 of them instead ("could not find it"), and photo
+  prices scored 20%.
+- **Latency:** 6.4 s at the median and 11.2 s at the 95th percentile. Almost all of it is
+  the model; retrieval takes under 40 ms, and the fixed reply needs no model call.
 
 The first end-to-end run, before two fixes, scored 0 of 20 on both category questions and
 photo prices:
@@ -132,8 +136,6 @@ on phrased queries too, using templates the end-to-end run does not use.
 - **Generated questions:** they show whether lookup and refusal work, not how people phrase
   things. Next: a hand-written set of shopper queries, including descriptive ones where
   CLIP text might help.
-- **Uncertain photos:** do not rely on a small model to follow the hedge. Build the "closest
-  items" reply deterministically from the top matches.
 - **Photos of products not carried:** a vision model that sees the photo and the top match
   could check identity, which CLIP ranking cannot.
 - **Bigger model:** run the same benchmark with `gpt-4o-mini` (`make eval`), to separate

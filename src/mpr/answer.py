@@ -40,6 +40,11 @@ labels of the products the answer is about."""
 
 NOT_FOUND = "I couldn't find that product in this catalog."
 AMBIGUOUS_MARGIN = 0.005  # top-2 image cosines closer than this: the photo cannot decide
+CLOSEST_ITEMS = 3
+UNCERTAIN_PHOTO = (
+    "This photo doesn't closely match anything in the catalog, so it may show a product we "
+    "don't carry. The closest catalog items are:"
+)
 GREETING = "Hi! Ask me about a product, or upload a photo of one."
 NEED_INPUT = "Type a question or upload a product photo."
 
@@ -159,6 +164,30 @@ class Assistant:
                 return list(msg["product_ids"])
         return []
 
+    def _closest_items_reply(self, retrieval: Retrieval, flags: list[str], t0: float) -> Answer:
+        """For a photo that matches nothing closely: say so, and list the closest items."""
+        hits = retrieval.hits[:CLOSEST_ITEMS]
+        lines = [UNCERTAIN_PHOTO]
+        for i, h in enumerate(hits, start=1):
+            p = self.index.products.iloc[h.row]
+            price = (
+                p["price_text"]
+                if isinstance(p["price_text"], str) and p["price_text"]
+                else "price not listed"
+            )
+            lines.append(f"{i}. {p['name']} ({price})")
+        return Answer(
+            status="answered",
+            text="\n".join(lines),
+            route=retrieval.route,
+            sources=[self.card(h.row, f"P{i}", h) for i, h in enumerate(hits, start=1)],
+            flags=flags,
+            model="none (closest-items reply)",
+            retrieved=[h.product_id for h in hits],
+            signals=retrieval.signals,
+            timings_ms={**retrieval.timings_ms, "total": _ms(t0)},
+        )
+
     # -- one turn --------------------------------------------------------------------------
     def ask(
         self, text: str = "", image: Image.Image | None = None, history: list[dict] | None = None
@@ -210,12 +239,9 @@ class Assistant:
             ambiguous = route == "image" and s.get("image_margin", 1.0) < AMBIGUOUS_MARGIN
             if uncertain:
                 # A photo match is often the right kind of product but not the product itself.
-                flags.append("uncertain_image")
-                note = ("Note: the photo was matched to these products by image similarity, but "
-                        "no match is close, so the photo may show a product this catalog does not "
-                        "carry. Say that, then answer with the closest items (name and price) and "
-                        "cite them.\n\n")  # fmt: skip
-            elif ambiguous:
+                # A fixed reply, not the model: told to hedge, a 3B model refused instead.
+                return self._closest_items_reply(retrieval, flags + ["uncertain_image"], t0)
+            if ambiguous:
                 flags.append("ambiguous_image")
                 note = ("Note: the photo matches the first products almost equally. If they are "
                         "different products, answer for each and ask which one the user means; "

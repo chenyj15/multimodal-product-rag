@@ -39,7 +39,7 @@
   },
   "alt_images_near_identical_share": 0.01,
   "alt_image_hit1_excluding_near_identical": 0.3333333333333333,
-  "runtime_s": 82.7,
+  "runtime_s": 94.6,
   "text_name_bm25_hit1": 0.961038961038961,
   "text_name_served_hit1": 0.961038961038961,
   "text_name_served_hit5": 0.9935064935064936,

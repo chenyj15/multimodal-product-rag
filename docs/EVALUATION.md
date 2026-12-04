@@ -70,11 +70,12 @@ except `qa_followup`.
 | `qa_oov_image` | photo of a held-out product + "What is this product and how much is it?" | cites nothing |
 
 A wrong answer gets one outcome: `refused`, `wrong_product`, `missing_value`,
-`answered_out_of_catalog` or `error`. For a photo of a product the catalog does not carry,
-a `hedged` answer also counts as correct. Such an answer is flagged `uncertain_image`, and
-the model was told to say the photo may show a product the catalog does not carry, then
-list the closest items. The model never sees the photo, so it cannot judge the match
-itself. The column that matters most for photos is **confidently wrong**: the answer cites
+`answered_out_of_catalog` or `error`. A photo below the confidence line gets a fixed
+`hedged` reply: the photo may show a product the catalog does not carry, then the 3 closest
+items with prices. This counts as correct in two cases: for a photo of a product the catalog
+does not carry, and for an in-catalog photo when the right product and its price are among
+the 3. The table counts hedged answers in their own column. The model never sees the photo,
+so it cannot judge the match itself. The column that matters most for photos is **confidently wrong**: the answer cites
 a product that is not the one asked about, and there is no uncertainty flag. Each run also reports:
 
 - **Unsupported claims:** the share of answered replies with a price or URL that is not in

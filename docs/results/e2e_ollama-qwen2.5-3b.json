@@ -4,29 +4,29 @@
   "encoder": "clip:openai/clip-vit-base-patch32",
   "n": 140,
   "date": "2026-12-04",
-  "answerable_correct": 0.83,
+  "answerable_correct": 0.88,
   "out_of_catalog_refused": 1.0,
   "unsupported_claim_rate": 0.0,
   "bad_json": 0,
   "invalid_citations": 0,
   "confidently_wrong": 0.007142857142857143,
   "photo_confidently_wrong": 0.025,
-  "latency_p50_ms": 8529.081937507726,
-  "latency_p95_ms": 12377.287818799958,
+  "latency_p50_ms": 6409.407041501254,
+  "latency_p95_ms": 11179.913564852903,
   "by_kind": {
     "qa_category": 0.95,
     "qa_followup": 1.0,
-    "qa_image_price": 0.2,
+    "qa_image_price": 0.45,
     "qa_oov_image": 1.0,
     "qa_oov_text": 1.0,
     "qa_picture": 1.0,
     "qa_price": 1.0
   },
   "outcomes": {
-    "ok": 122,
-    "refused": 15,
-    "missing_value": 1,
-    "wrong_product": 1,
-    "hedged": 1
+    "ok": 110,
+    "hedged": 18,
+    "wrong_product": 6,
+    "refused": 5,
+    "missing_value": 1
   }
 }

@@ -43,7 +43,7 @@ test split; everything tuned was tuned on dev.
 | Photo lookup | **36.3%** Hit@1 on a listing's second photo; **47.3%** with the category name added (16 fixed, 0 broken, p = 3e-5) |
 | Not carried, by name | 93% of held-out product names and 100% of famous out-of-catalog products refused, with 100% of in-catalog names answered. The first version's 0.25 rule refused **0%** |
 | Not carried, by photo | not separable by image similarity: held-out photos score as high as real ones. The cosine does predict correctness: 81.5% Hit@1 above the fitted line vs 26.1% below, and 72% of held-out photos get an "uncertain" hedge |
-| End to end (3B, local) | text questions **79 / 80** correct; out-of-catalog **40 / 40** refused or hedged; photo prices 4 / 20; 1 of 40 photo answers confidently wrong; **0** invented prices or links; p50 8.5 s |
+| End to end (3B, local) | text questions **79 / 80** correct; out-of-catalog **40 / 40** refused or hedged; photo prices 9 / 20 (4 answered, 5 in a fixed "closest items" reply); 1 of 40 photo answers confidently wrong; **0** invented prices or links; p50 6.4 s |
 
 Write-up: **[docs/FINDINGS.md](docs/FINDINGS.md)**. `make results` and `make eval-ollama`
 regenerate every number into [docs/results/](docs/results/RESULTS.md)
@@ -75,7 +75,7 @@ git clone https://github.com/chenyj15/multimodal-product-rag.git
 cd multimodal-product-rag
 python3.11 -m venv .venv && source .venv/bin/activate
 make install-light   # everything except torch
-make test            # 74 tests, ~10 s
+make test            # 75 tests, ~10 s
 make run-sample      # build the sample index, run the retrieval benchmark
 make rerun-sample    # skipped: nothing changed
 make broken-demo     # wrong layout -> exit code 3
@@ -194,7 +194,7 @@ docs/                 design, evaluation, generated results
 - [x] Cited answers with citation and grounding checks, follow-ups, PII redaction
 - [x] OpenAI and Ollama clients, FastAPI, Streamlit, CI
 - [x] First full run on the real catalog and a findings write-up
-- [ ] Deterministic "closest items" reply for uncertain photos (the 3B model refused instead of hedging)
+- [x] Fixed "closest items" reply for uncertain photos (told to hedge, the 3B model refused instead)
 - [ ] A vision model that checks the top match against the photo ("do we carry it?" for photos)
 - [ ] Same benchmark with `gpt-4o-mini`, to separate model effects from retrieval effects
 - [ ] A hand-written question set from real shopping queries; CLIP text → image for descriptive queries

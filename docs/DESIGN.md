@@ -24,7 +24,7 @@ generated from the catalog with a fixed seed, so a reader can rerun all of it.
 | The API reported the requested model (`gpt-4o`) while `gpt-4o-mini` answered | `ChatResponse(model=payload.model, ...)` | `model` is the client that answered |
 | Evaluation: 9 questions scored by keyword match; 3 of them asked about products not in the catalog, so correct refusals scored 0 | `FINAL AVERAGE RESPONSE RELEVANCE SCORE: 0.39` | generated benchmark with gold product + gold value, refusal scored as correct where it is correct (EVALUATION.md) |
 | Embeddings, indexes and the cleaned catalog lived in Drive zips; paths pointed at `/content/drive`, `/opt/miniconda3`, `../clip-output-new` | READMEs | `make real` rebuilds everything from the Kaggle CSV |
-| No tests, no CI; a GitHub token in a notebook | repository | 74 tests, CI on every push, no secrets in the tree |
+| No tests, no CI; a GitHub token in a notebook | repository | 75 tests, CI on every push, no secrets in the tree |
 
 ## 3. Data
 
@@ -152,9 +152,12 @@ separately.
 
 What the image cosine does predict is whether the top match is right. On dev, Hit@1 is about
 84% above 0.9 and 20% below 0.85. `make results` fits `image_confident_cos`, the lowest
-cosine with ≥ 80% top-1 precision. A photo answer below it is flagged `uncertain_image`, and
-the model is told to present the closest catalog items rather than name the product in the
-photo. That is the honest answer to "what is this?" when the catalog may not carry it.
+cosine with ≥ 80% top-1 precision. A photo query below it is flagged `uncertain_image` and
+gets a fixed reply instead of a model answer: "This photo doesn't closely match anything in
+the catalog, so it may show a product we don't carry. The closest catalog items are:",
+followed by the top 3 with their prices. That is the honest answer to "what is this?" when
+the catalog may not carry it. The first version of this step only told the model to hedge,
+and the 3B model refused all 10 such questions instead (FINDINGS §5).
 
 If the top two image hits are within 0.005 cosine, the photo alone cannot decide between
 them. The answer is flagged `ambiguous_image`, and the model is told to name the candidates
