@@ -83,6 +83,9 @@ make eval-sample     # end-to-end benchmark with the rule-based stand-in
 make app-sample      # chat UI on http://localhost:8501
 ```
 
+The `make install*` targets pin the versions the suite was verified with
+([constraints.txt](constraints.txt)); CI uses the same pins.
+
 The sample uses a hash encoder (no model download), so its retrieval numbers are meaningless.
 They only show that the plumbing works. Output goes to `out/sample-results/` and is not
 committed.

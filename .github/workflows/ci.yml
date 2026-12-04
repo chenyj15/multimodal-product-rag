@@ -18,7 +18,7 @@ jobs:
           cache: pip
 
       - name: Install (no torch; the sample uses the hash encoder)
-        run: pip install -e ".[app,dev]"
+        run: pip install -e ".[app,dev]" -c constraints.txt
 
       - name: Lint
         run: make lint

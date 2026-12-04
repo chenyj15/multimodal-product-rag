@@ -23,10 +23,10 @@ help: ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-15s %s\n", $$1, $$2}'
 
 install: ## install with CLIP (torch, transformers), the app and dev tools
-	$(PY) -m pip install -e ".[clip,app,dev]"
+	$(PY) -m pip install -e ".[clip,app,dev]" -c constraints.txt
 
 install-light: ## install without torch: enough for the tests and the sample run
-	$(PY) -m pip install -e ".[app,dev]"
+	$(PY) -m pip install -e ".[app,dev]" -c constraints.txt
 
 lint: ## ruff lint + format check
 	ruff check . && ruff format --check .
