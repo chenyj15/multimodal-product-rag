@@ -24,7 +24,7 @@ generated from the catalog with a fixed seed, so a reader can rerun all of it.
 | The API reported the requested model (`gpt-4o`) while `gpt-4o-mini` answered | `ChatResponse(model=payload.model, ...)` | `model` is the client that answered |
 | Evaluation: 9 questions scored by keyword match; 3 of them asked about products not in the catalog, so correct refusals scored 0 | `FINAL AVERAGE RESPONSE RELEVANCE SCORE: 0.39` | generated benchmark with gold product + gold value, refusal scored as correct where it is correct (EVALUATION.md) |
 | Embeddings, indexes and the cleaned catalog lived in Drive zips; paths pointed at `/content/drive`, `/opt/miniconda3`, `../clip-output-new` | READMEs | `make real` rebuilds everything from the Kaggle CSV |
-| No tests, no CI; a GitHub token in a notebook | repository | 69 tests, CI on every push, no secrets in the tree |
+| No tests, no CI; a GitHub token in a notebook | repository | 74 tests, CI on every push, no secrets in the tree |
 
 ## 3. Data
 
@@ -87,7 +87,7 @@ catalog CSV ──read_raw──> layout check ──prepare──> products + q
 
 | Route | When | Ranking |
 |---|---|---|
-| `text` | product words, no photo | RRF (k = 60) of CLIP-text and BM25 top 50 |
+| `text` | product words, no photo | RRF (k = 60) of BM25 and CLIP-text top 50; CLIP's share of the vote chosen on dev from {0, 0.1, 0.25, 0.5, 1} |
 | `image` | photo; text absent or only question words | CLIP image cosine |
 | `image+text` | photo and product words | image top 50, re-ranked by `image_cos + w × overlap` |
 | `follow_up` | no product words, no photo, a previous answer cited products | those products, no search |
@@ -105,6 +105,11 @@ products are candidates, and the words act as a tie-breaker and a filter among l
 `overlap` is the share of the query's product words found in the product's name and
 category path. `w` is chosen on the dev split from {0.01 … 0.5} (`RESULTS.md` has the sweep).
 
+**Why CLIP's text vote is a fitted weight.** CLIP's text tower was trained to match
+captions to images, not text to text, and it reads 77 tokens. On the real catalog, with an
+equal vote, it pulled name lookups below BM25 alone (88% vs 97% Hit@1) and category lookups
+further (53% vs 70%). Its share is now chosen on dev, and 0 (BM25 only) is one of the options.
+
 Raw cosines are kept on every hit (`text_cos`, `image_cos`), because the guard needs
 calibrated scores and RRF scores are only ranks.
 
@@ -115,17 +120,41 @@ redaction (emails, US phone numbers) of the question and of the history sent to 
 
 After retrieval, `decide` asks whether the hits are about what was asked:
 
-- `text`: the best top-k product contains ≥ `min_overlap` of the query's product words, and
-  the top CLIP-text cosine is ≥ `text_cos`.
+- `text`: a top-k product contains ≥ `min_overlap` of the query's product words, **or** the
+  query contains ≥ `min_coverage` of a top-k product's short name; and the top CLIP-text
+  cosine is ≥ `text_cos` (unused when the text route is BM25 only).
 - `image`: the top image cosine is ≥ `image_cos`.
 - `image+text`: either check passes.
 
 If the check fails, the assistant replies "I couldn't find that product in this catalog."
 It shows up to three `suggestions` that are labelled as not a match, and it does not call
-the model. `make results` fits the three thresholds on the dev split by grid search for
-balanced accuracy (in-catalog passed vs out-of-catalog refused), then reports four policies
-on the test split: no guard, the first version's 0.25 rule, default thresholds, and
-calibrated.
+the model. `make results` fits the thresholds on the dev split by grid search: for each
+route, the threshold that refuses the most out-of-catalog queries while still passing at
+least 90% of in-catalog ones (`MPR_MIN_PASS`). It then reports four policies on the test
+split: no guard, the first version's 0.25 rule, default thresholds, and calibrated.
+
+Balanced accuracy was the first objective, and the real catalog showed why it is the wrong
+one for photos. A held-out product's photo is as close to its nearest catalog photo as a
+second photo of an indexed product (median top cosine 0.84 vs 0.82), so the score that
+"won" balanced accuracy (0.52) refused 97% of in-catalog photos. With the pass-rate
+constraint, the image threshold stays low: the guard cannot tell from a photo alone whether
+the product is carried.
+
+The first end-to-end run exposed a second problem. Fitted on bare names, the rule became
+"every product word of the query must appear in one product" (overlap ≥ 1.0). Then
+"What category is the X listed in?" was refused 20 times out of 20, because "listed" is in
+no product name. The fix has two parts. First, the product-side check: all of a product's
+short name appears in the question, however many other words surround it. Second, every
+text query also runs inside a question during calibration ("Is the X in stock?", "I'm
+looking for the X for my nephew"), using templates that differ from the end-to-end ones.
+Both rules are fitted together, and the guard table reports bare and phrased queries
+separately.
+
+What the image cosine does predict is whether the top match is right. On dev, Hit@1 is about
+84% above 0.9 and 20% below 0.85. `make results` fits `image_confident_cos`, the lowest
+cosine with ≥ 80% top-1 precision. A photo answer below it is flagged `uncertain_image`, and
+the model is told to present the closest catalog items rather than name the product in the
+photo. That is the honest answer to "what is this?" when the catalog may not carry it.
 
 If the top two image hits are within 0.005 cosine, the photo alone cannot decide between
 them. The answer is flagged `ambiguous_image`, and the model is told to name the candidates

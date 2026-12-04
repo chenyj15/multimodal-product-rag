@@ -6,7 +6,8 @@ Channels
     image   CLIP image embedding of the upload vs. primary product images (image.faiss)
 
 Routes
-    text         product words, no image: dense and bm25 fused with reciprocal rank fusion
+    text         product words, no image: dense and bm25 fused with reciprocal rank fusion,
+                 CLIP's share of the vote (dense_weight) chosen on the dev split
     image        a photo, and the text has no product words ("what is this? how much?")
     image+text   a photo and product words: the photo picks the candidates and the words
                  re-rank them, score = image cosine + fusion_weight x word overlap
@@ -28,7 +29,7 @@ import numpy as np
 from PIL import Image
 
 from mpr.index import Index
-from mpr.text import content_tokens
+from mpr.text import content_tokens, tokens
 
 RRF_K = 60
 TEXT_MODES = ("dense", "bm25", "hybrid")
@@ -64,7 +65,9 @@ class Retriever:
         text_mode: str = "hybrid",
         text_with_image: bool = True,
         fusion_weight: float = DEFAULT_FUSION_WEIGHT,
+        dense_weight: float = 0.5,
         candidates: int = 50,
+        encoder=None,
     ):
         if text_mode not in TEXT_MODES:
             raise ValueError(f"text_mode must be one of {TEXT_MODES}")
@@ -72,10 +75,19 @@ class Retriever:
         self.text_mode = text_mode
         self.text_with_image = text_with_image
         self.fusion_weight = fusion_weight
+        self.dense_weight = dense_weight  # text route: CLIP's share of the RRF vote (bm25: rest)
         self.candidates = candidates
+        self.encoder = encoder  # None: the index's encoder (evaluation passes a memoising one)
 
     def _overlap(self, words: set[str], row: int) -> float:
+        """Share of the query's product words found in the product's name or category."""
         return len(words & self.index.keyword_tokens[row]) / len(words) if words else 0.0
+
+    def _coverage(self, text: str, row: int) -> float:
+        """Share of the product's short-name words found in the query. Unlike the overlap,
+        extra words in the question ("listed", "for my nephew") do not lower it."""
+        name = self.index.short_tokens[row]
+        return len(name & set(tokens(text))) / len(name) if name else 0.0
 
     def search(
         self,
@@ -85,17 +97,31 @@ class Retriever:
         text_mode: str | None = None,
         text_with_image: bool | None = None,
         fusion_weight: float | None = None,
+        dense_weight: float | None = None,
     ) -> Retrieval:
         text_mode = text_mode or self.text_mode
         text_with_image = self.text_with_image if text_with_image is None else text_with_image
         lam = self.fusion_weight if fusion_weight is None else fusion_weight
-        idx, enc, c = self.index, self.index.encoder, self.candidates
+        dw = self.dense_weight if dense_weight is None else dense_weight
+        if text_mode == "hybrid" and dw <= 0:
+            text_mode = "bm25"
+        elif text_mode == "hybrid" and dw >= 1:
+            text_mode = "dense"
+        weights = (
+            {"dense": 1.0, "bm25": 1.0} if text_mode != "hybrid" else {"dense": dw, "bm25": 1 - dw}
+        )
+        idx, c = self.index, self.candidates
+
+        # CLIP loads only when a channel needs it: BM25-only text queries never touch it.
+        def enc():
+            return self.encoder or self.index.encoder
+
         words = content_tokens(text)
         use_text = bool(words) and (image is None or text_with_image)
         timings: dict[str, float] = {}
         signals: dict = {"content_tokens": sorted(words)}
 
-        text_lists: list[list[int]] = []
+        text_lists: list[tuple[float, list[int]]] = []
         text_cos: dict[int, float] = {}
         image_cos: dict[int, float] = {}
         bm25_scores: dict[int, float] = {}
@@ -105,14 +131,14 @@ class Retriever:
         if use_text:
             if text_mode in ("dense", "hybrid"):
                 t = time.perf_counter()
-                q_text = enc.encode_text([text])
+                q_text = enc().encode_text([text])
                 timings["encode_text"] = (time.perf_counter() - t) * 1000
                 t = time.perf_counter()
                 scores, rows = idx.text_index.search(q_text, min(c, idx.text_index.ntotal))
                 timings["search_text"] = (time.perf_counter() - t) * 1000
                 ranked = [int(r) for r in rows[0] if r >= 0]
                 text_cos.update(zip(ranked, scores[0][: len(ranked)].tolist(), strict=True))
-                text_lists.append(ranked)
+                text_lists.append((weights["dense"], ranked))
                 signals["top_text_cos"] = float(scores[0][0]) if ranked else 0.0
             if text_mode in ("bm25", "hybrid"):
                 t = time.perf_counter()
@@ -120,12 +146,12 @@ class Retriever:
                 timings["bm25"] = (time.perf_counter() - t) * 1000
                 ranked = [int(r) for r in rows]
                 bm25_scores.update(zip(ranked, scores.tolist(), strict=True))
-                text_lists.append(ranked)
+                text_lists.append((weights["bm25"], ranked))
                 signals["top_bm25"] = float(scores[0]) if len(scores) else 0.0
 
         if image is not None and idx.image_index.ntotal:
             t = time.perf_counter()
-            q_image = enc.encode_images([image])
+            q_image = enc().encode_images([image])
             timings["encode_image"] = (time.perf_counter() - t) * 1000
             t = time.perf_counter()
             scores, img_rows = idx.image_index.search(q_image, min(c, idx.image_index.ntotal))
@@ -151,8 +177,7 @@ class Retriever:
             score = {row: image_cos[row] for row in image_ranked}
         elif use_text:
             route = "text"
-            w = 1.0 / len(text_lists)
-            for ranked in text_lists:
+            for w, ranked in text_lists:
                 for rank, row in enumerate(ranked):
                     score[row] = score.get(row, 0.0) + w / (RRF_K + rank + 1)
         else:
@@ -176,6 +201,7 @@ class Retriever:
             signals["max_overlap"] = max(overlaps)
         else:
             signals["top_overlap"] = signals["max_overlap"] = 0.0
+        signals["max_coverage"] = max((self._coverage(text, h.row) for h in hits), default=0.0)
         return Retrieval(route=route, hits=hits, signals=signals, timings_ms=timings)
 
     def _exact_text_cos(self, q_text: np.ndarray | None, row: int) -> float | None:

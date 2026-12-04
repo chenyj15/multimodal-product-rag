@@ -39,13 +39,17 @@ def test_results_report(built, tmp_path):
     ):
         assert heading in text
     assert summary["quarantined"] == built.planted["quarantined"]
-    assert summary["text_name_hybrid_hit1"] > 0.95
+    assert summary["text_name_served_hit1"] > 0.95
+    assert summary["text_config"] in evaluate.TEXT_CONFIGS
     th = Thresholds.load(artifacts)
     assert th.source.startswith("calibrated")
     assert th.fusion_weight in evaluate.FUSION_GRID
+    assert th.dense_weight == evaluate.TEXT_CONFIGS[summary["text_config"]]
     assert json.loads((artifacts / CALIBRATION_FILE).read_text())["image_cos"] == th.image_cos
     # the guard has to refuse the out-of-catalog list on the held-out half
     assert summary["guard_test_oov_text_other"] > 0.9
+    # and, by construction on dev, pass most in-catalog name lookups on test
+    assert summary["guard_test_text_name"] >= 0.8
     for f in ("retrieval_by_query.csv", "retrieval_metrics.csv", "guard_test.csv", "summary.json"):
         assert (out / f).exists()
 
@@ -91,3 +95,24 @@ def test_v1_rule_is_the_old_fixed_threshold():
         "top_text_cos": [0.8, None, 0.9], "top_image_cos": [None, 0.2, None],
     })  # fmt: skip
     assert evaluate.v1_rule(prod).tolist() == [True, False, False]
+    # BM25-only serving has no CLIP text cosine; the v1 rule uses the CLIP run of the query
+    prod["top_text_cos"] = [None, None, None]
+    prod["clip_text_cos"] = [0.8, None, 0.9]
+    assert evaluate.v1_rule(prod).tolist() == [True, False, False]
+
+
+def test_hedged_photo_answer_to_an_out_of_catalog_photo_is_not_wrong(built):
+    idx = built.index()
+    oov = {"kind": "qa_oov_image", "gold_id": None}
+    hedged = Answer("answered", "May not be carried; closest: ...", sources=[{"id": "x"}],
+                    flags=["uncertain_image"])  # fmt: skip
+    assert evaluate.grade(oov, hedged, idx) == (True, "hedged")
+
+
+def test_text_queries_also_run_inside_a_question(built):
+    queries, _ = evaluate.build_queries(built.index(), n=20)
+    phrased = [q for q in queries if q.phrasing == "phrased"]
+    assert phrased and all(q.kind in evaluate.TEXT_KINDS for q in phrased)
+    assert all(q.text != q.qid for q in phrased)
+    assert not any(t.split("{x}")[0] in ("How much does the ", "What category is the ")
+                   for t in evaluate.GUARD_TEMPLATES)  # fmt: skip

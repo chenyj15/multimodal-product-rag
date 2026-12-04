@@ -3,6 +3,7 @@ import json
 import pytest
 
 from mpr.answer import Assistant, parse_reply, unsupported_claims
+from mpr.guard import Thresholds
 from mpr.llm import FakeClient, ModelUnavailable
 
 
@@ -101,7 +102,7 @@ def test_look_alike_photo_is_flagged_ambiguous(built):
     ans = a.ask("What is this?", built.image(t["query_image"]))
     assert ans.route == "image"
     assert "ambiguous_image" in ans.flags
-    assert "look almost the same" in fake.calls[0][-1]["content"]
+    assert "almost equally" in fake.calls[0][-1]["content"]
 
 
 def test_model_unavailable(built, product):
@@ -124,3 +125,22 @@ def test_rule_based_client_end_to_end(assistant, product):
     ans = assistant.ask(f"How much does the {product.short_name} cost?")
     assert ans.status == "answered"
     assert product.price_text.split(" - ")[0] in ans.text
+
+
+def test_photo_below_the_confidence_threshold_is_flagged_uncertain(built):
+    t = built.planted["twins"]
+    fake = FakeClient(replies=[reply("Closest items.", ["P1"])])
+    th = Thresholds(image_confident_cos=1.01)  # nothing is confident
+    a = Assistant(built.index(), fake, thresholds=th)
+    ans = a.ask("What is this?", built.image(t["query_image"]))
+    assert "uncertain_image" in ans.flags
+    assert "does not carry" in fake.calls[0][-1]["content"]
+
+
+def test_text_route_uses_the_fitted_dense_weight(built):
+    p = built.index().products.iloc[3]
+    a = Assistant(built.index(), FakeClient(replies=[reply("ok", ["P1"])]),
+                  thresholds=Thresholds(dense_weight=0.0))  # fmt: skip
+    ans = a.ask(p.short_name)
+    assert "encode_text" not in ans.timings_ms  # BM25 only: CLIP is never called
+    assert ans.sources[0]["id"] == p.id

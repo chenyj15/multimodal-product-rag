@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
 import time
 from collections import Counter
@@ -46,6 +48,8 @@ from mpr.retrieve import Retrieval, Retriever
 from mpr.stats import md_table, pct, rate_ci
 from mpr.text import content_tokens
 
+log = logging.getLogger(__name__)
+
 KINDS = {
     "text_name": "short form of a product title",
     "text_category": "a category name",
@@ -60,6 +64,26 @@ TEXT_KINDS = ("text_name", "text_category", "oov_text_holdout", "oov_text_other"
 # The configuration the assistant serves with, per query kind (image+text: the fitted weight).
 PRODUCTION_CONFIG = {"image_alt": "image", "oov_image_holdout": "image"}
 FUSION_GRID = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
+# Text route: CLIP's share of the RRF vote. 0 = BM25 only, 1 = CLIP only.
+TEXT_CONFIGS = {
+    "bm25": 0.0,
+    "hybrid@0.1": 0.1,
+    "hybrid@0.25": 0.25,
+    "hybrid@0.5": 0.5,
+    "dense": 1.0,
+}
+# Guard: refuse as many out-of-catalog queries as possible while passing at least this share
+# of in-catalog ones (dev split). Photo answers: "confident" where top-1 precision >= target.
+MIN_PASS = float(os.getenv("MPR_MIN_PASS", "0.9"))
+PHOTO_PRECISION = 0.8
+GUARD_TEMPLATES = (
+    "Is the {x} in stock?",
+    "I'm looking for the {x} for my nephew",
+    "Where can I find the {x}?",
+    "any details on the {x}",
+    "Do you sell the {x} online",
+    "{x} please",
+)
 K_EVAL = 10
 V1_COSINE = 0.25  # the first version's fixed threshold
 
@@ -77,6 +101,7 @@ class Query:
     gold_id: str | None
     gold_leaf: str | None
     split: str
+    phrasing: str = "bare"  # bare | phrased (wrapped in a question; used by the guard only)
 
     @property
     def answerable(self) -> bool:
@@ -175,7 +200,18 @@ def build_queries(index: Index, n: int = 300, seed: int = 7) -> tuple[list[Query
             Query(f"oov-{text}", "oov_text_other", text, None, None, None, split_of(text))
         )
     notes["oov_other_collisions_dropped"] = dropped
-    return queries, notes
+
+    # Every text query once more inside a question, so the guard is fitted on the kind of
+    # sentence it will see. These templates differ from the end-to-end questions on purpose.
+    phrased = []
+    for q in queries:
+        if q.kind in TEXT_KINDS:
+            t = GUARD_TEMPLATES[
+                int(hashlib.sha1(q.qid.encode()).hexdigest()[:8], 16) % len(GUARD_TEMPLATES)
+            ]
+            phrased.append(Query(q.qid + "~phrased", q.kind, t.format(x=q.text), None,
+                                 q.gold_id, q.gold_leaf, q.split, "phrased"))  # fmt: skip
+    return queries + phrased, notes
 
 
 def held_out_photos(index: Index) -> pd.DataFrame:
@@ -190,7 +226,7 @@ class QueryImages:
     """Fetches all query images once (cached on disk), decodes one at a time."""
 
     def __init__(self, index: Index, refs: list[str], cache_dir: Path):
-        self.base = Path(index.manifest.get("catalog_dir", "."))
+        self.base = index.catalog_dir
         self.files, self.failed = images.prefetch(refs, self.base, cache_dir)
 
     def get(self, ref: str):
@@ -205,7 +241,9 @@ class QueryImages:
 
 def _configs(kind: str) -> list[tuple[str, dict]]:
     if kind in TEXT_KINDS:
-        return [(m, {"text_mode": m}) for m in ("dense", "bm25", "hybrid")]
+        return [
+            (name, {"text_mode": "hybrid", "dense_weight": w}) for name, w in TEXT_CONFIGS.items()
+        ]
     if kind == "image_alt_text":
         return [("image", {"text_with_image": False})] + [
             (f"fusion@{w:g}", {"fusion_weight": w}) for w in FUSION_GRID
@@ -213,14 +251,41 @@ def _configs(kind: str) -> list[tuple[str, dict]]:
     return [("image", {})]
 
 
+class MemoEncoder:
+    """Encodes each query text and query image once, however many configurations use it."""
+
+    def __init__(self, encoder):
+        self.encoder, self.name, self.dim = encoder, encoder.name, encoder.dim
+        self.texts: dict[str, np.ndarray] = {}
+        self.images: dict[int, np.ndarray] = {}
+
+    def encode_text(self, texts):
+        missing = [t for t in dict.fromkeys(texts) if t not in self.texts]
+        if missing:
+            self.texts.update(zip(missing, self.encoder.encode_text(missing), strict=True))
+        return np.stack([self.texts[t] for t in texts])
+
+    def encode_images(self, imgs):
+        missing = [im for im in imgs if id(im) not in self.images]
+        if missing:
+            vecs = self.encoder.encode_images(missing)
+            self.images.update({id(im): v for im, v in zip(missing, vecs, strict=True)})
+        return np.stack([self.images[id(im)] for im in imgs])
+
+
 def run_retrieval(
     index: Index, queries: list[Query], qimages: QueryImages, serve_k: int = 5
 ) -> pd.DataFrame:
     """Search at k = 10 for the ranking metrics; guard signals are taken at the serving k."""
-    retriever = Retriever(index)
+    memo = MemoEncoder(index.encoder)
+    retriever = Retriever(index, encoder=memo)
     leaves = index.products["leaf_category"]
     rows = []
-    for q in queries:
+    t0 = time.perf_counter()
+    for i, q in enumerate(queries, start=1):
+        if i % 200 == 0:
+            log.info("retrieval: %d/%d queries (%.0fs)", i, len(queries), time.perf_counter() - t0)
+        memo.images.clear()  # one image per query; texts repeat across queries and stay cached
         image = qimages.get(q.image_ref) if q.image_ref else None
         if q.image_ref and image is None:
             continue
@@ -237,7 +302,7 @@ def run_retrieval(
                 top = [leaves.iat[h.row] for h in r.hits[:5]]
                 cat_p5 = sum(t == q.gold_leaf for t in top) / max(len(top), 1)
             rows.append({
-                "qid": q.qid, "kind": q.kind, "split": q.split, "config": config,
+                "qid": q.qid, "kind": q.kind, "split": q.split, "config": config, "phrasing": q.phrasing,
                 "production": config == PRODUCTION_CONFIG.get(q.kind, "hybrid"),
                 "route": r.route, "n_hits": len(served), "gold_rank": gold_rank,
                 "cat_top1": None if not q.gold_leaf else bool(r.hits) and leaves.iat[r.hits[0].row] == q.gold_leaf,
@@ -246,6 +311,7 @@ def run_retrieval(
                 "top_text_cos": r.signals.get("top_text_cos"),
                 "top_image_cos": r.signals.get("top_image_cos"),
                 "max_overlap": overlap if words else 0.0,
+                "max_coverage": max((retriever._coverage(q.text, h.row) for h in served), default=0.0),
                 "image_margin": r.signals.get("image_margin"),
                 "latency_ms": sum(r.timings_ms.values()),
             })  # fmt: skip
@@ -289,6 +355,36 @@ def paired(df: pd.DataFrame, kind: str, a: str, b: str) -> dict | None:
             "b_hit1": float(xb.mean()), **stats.mcnemar_exact(xa.tolist(), xb.tolist())}  # fmt: skip
 
 
+def _kind_hit1(g: pd.DataFrame) -> float:
+    if not len(g):
+        return float("nan")
+    if g["kind"].iat[0] == "text_category":
+        return float(g["cat_top1"].astype(bool).mean())
+    return float(_hit(g, 1).mean())
+
+
+def fit_text_config(df: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Hit@1 of each text configuration (mean of name and category lookup); chosen on dev."""
+    rows = []
+    for config, w in TEXT_CONFIGS.items():
+        row = {"config": config, "dense_weight": w}
+        for split in ("dev", "test"):
+            parts = [
+                _kind_hit1(
+                    df[(df["kind"] == k) & (df["config"] == config) & (df["split"] == split)]
+                )
+                for k in ("text_name", "text_category")
+            ]
+            row[f"{split}_name"], row[f"{split}_category"] = parts
+            row[f"{split}_mean"] = (
+                float(np.nanmean(parts)) if not all(np.isnan(parts)) else float("nan")
+            )
+        rows.append(row)
+    sweep = pd.DataFrame(rows)
+    ranked = sweep.sort_values(["dev_mean", "dense_weight"], ascending=[False, True])
+    return sweep, str(ranked.iloc[0]["config"])
+
+
 def fit_fusion_weight(df: pd.DataFrame) -> tuple[pd.DataFrame, float]:
     """Hit@1 of each image+text weight on dev and test; the weight is chosen on dev."""
     g = df[(df["kind"] == "image_alt_text") & df["config"].str.startswith("fusion@")]
@@ -307,7 +403,9 @@ def fit_fusion_weight(df: pd.DataFrame) -> tuple[pd.DataFrame, float]:
 # -- guard ---------------------------------------------------------------------------------
 def _as_retrieval(row) -> Retrieval:
     signals = {
-        k: row[k] for k in ("top_text_cos", "top_image_cos", "max_overlap") if pd.notna(row[k])
+        k: row[k]
+        for k in ("top_text_cos", "top_image_cos", "max_overlap", "max_coverage")
+        if pd.notna(row[k])
     }
     return Retrieval(route=row["route"], hits=[None] * int(row["n_hits"]), signals=signals)
 
@@ -320,8 +418,12 @@ def answers(prod: pd.DataFrame, th: Thresholds | None) -> pd.Series:
 
 
 def v1_rule(prod: pd.DataFrame) -> pd.Series:
-    """The first version: answer whenever the top cosine is >= 0.25."""
-    cos = prod["top_image_cos"].where(prod["route"].str.startswith("image"), prod["top_text_cos"])
+    """The first version: answer whenever the top CLIP cosine is >= 0.25.
+
+    Its cosine is always CLIP's, so text queries use `clip_text_cos` (the CLIP-only run of
+    the same query) even when the served text configuration is BM25 only."""
+    text_cos = prod["clip_text_cos"] if "clip_text_cos" in prod else prod["top_text_cos"]
+    cos = prod["top_image_cos"].where(prod["route"].str.startswith("image"), text_cos)
     return (prod["n_hits"] > 0) & (cos.fillna(0) >= V1_COSINE)
 
 
@@ -339,31 +441,71 @@ def _grid(values: pd.Series, steps: int, digits: int) -> list[float]:
     return sorted({0.0, *np.round(np.quantile(v, np.linspace(0, 1, steps)), digits).tolist()})
 
 
+def _constrained(pred: pd.Series, answerable: pd.Series) -> tuple[bool, float, float]:
+    """(feasible, out-of-catalog refused, in-catalog passed) for one candidate threshold."""
+    passed = float(pred[answerable].mean()) if answerable.any() else 1.0
+    refused = float((~pred[~answerable]).mean()) if (~answerable).any() else 0.0
+    return passed >= MIN_PASS, refused, passed
+
+
 def calibrate(prod: pd.DataFrame) -> tuple[Thresholds, dict]:
+    """Per route: the threshold that refuses the most out-of-catalog dev queries while still
+    passing >= MIN_PASS of the in-catalog ones (ties: the one that passes more)."""
     dev = prod[prod["split"] == "dev"]
     text = dev[dev["kind"].isin(TEXT_KINDS)]
     t_ans = text["kind"].isin(ANSWERABLE)
     searched = (text["n_hits"] > 0) & (text["route"] != "none")  # decide() refuses the rest
-    best = (-1.0, 0.0, 0.0)
+    best = (False, -1.0, -1.0, 0.0, 0.0)
+    best = (False, -1.0, -1.0, 0.0, 0.0, 1.0)
     for o in (0.0, 0.25, 1 / 3, 0.5, 2 / 3, 0.75, 1.0):
-        for c in _grid(text["top_text_cos"], 21, 3):
-            pred = searched & (text["max_overlap"] >= o) & (text["top_text_cos"].fillna(1.0) >= c)
-            score = _balanced(pred, t_ans)
-            if score > best[0] + 1e-9:
-                best = (score, o, c)
+        for cov in (0.5, 0.6, 0.75, 0.8, 1.0, 1.01):  # 1.01 = coverage check off
+            words = (text["max_overlap"] >= o - 1e-9) | (text["max_coverage"] >= cov - 1e-9)
+            for c in _grid(text["top_text_cos"], 21, 3):
+                pred = searched & words & (text["top_text_cos"].fillna(1.0) >= c)
+                ok, refused, passed = _constrained(pred, t_ans)
+                if ok and (refused, passed) > (best[1], best[2]):
+                    best = (ok, refused, passed, o, c, cov)
     img = dev[dev["kind"].isin(("image_alt", "oov_image_holdout"))]
     i_ans = img["kind"].eq("image_alt")
-    best_i = (-1.0, 0.0)
+    best_i = (False, -1.0, -1.0, 0.0)
     for c in _grid(img["top_image_cos"], 41, 4):
-        score = _balanced(img["top_image_cos"].fillna(0) >= c, i_ans)
-        if score > best_i[0] + 1e-9:
-            best_i = (score, c)
+        ok, refused, passed = _constrained(img["top_image_cos"].fillna(0) >= c, i_ans)
+        if ok and (refused, passed) > (best_i[1], best_i[2]):
+            best_i = (ok, refused, passed, c)
+
+    # Photo confidence: lowest cosine above which top-1 is right >= PHOTO_PRECISION of the time.
+    alt = dev[dev["kind"] == "image_alt"]
+    confident = 1.01
+    for c in _grid(alt["top_image_cos"], 41, 4):
+        sel = alt[alt["top_image_cos"] >= c]
+        if len(sel) >= 20 and _hit(sel, 1).mean() >= PHOTO_PRECISION:
+            confident = float(c)
+            break
     th = Thresholds(
-        min_overlap=float(best[1]), text_cos=float(best[2]), image_cos=float(best_i[1]),
+        min_overlap=round(float(best[3]), 4), min_coverage=round(float(best[5]), 4),
+        text_cos=float(best[4]), image_cos=float(best_i[3]),
+        image_confident_cos=confident,
         source=f"calibrated {date.today().isoformat()} on {len(dev):,} dev queries",
     )  # fmt: skip
-    return th, {"text_dev_balanced_acc": best[0], "image_dev_balanced_acc": best_i[0],
+    return th, {"min_pass": MIN_PASS, "text_dev_refused": best[1], "text_dev_passed": best[2],
+                "image_dev_refused": best_i[1], "image_dev_passed": best_i[2],
                 "dev_text_queries": len(text), "dev_image_queries": len(img)}  # fmt: skip
+
+
+def photo_confidence(prod: pd.DataFrame, th: Thresholds) -> dict:
+    """Test split: how often a photo answer is flagged uncertain, and Hit@1 in each group."""
+    test = prod[prod["split"] == "test"]
+    alt = test[test["kind"] == "image_alt"]
+    conf = alt["top_image_cos"] >= th.image_confident_cos
+    oov = test[test["kind"] == "oov_image_holdout"]
+    return {
+        "threshold": th.image_confident_cos,
+        "in_catalog_confident_share": float(conf.mean()) if len(alt) else float("nan"),
+        "hit1_confident": float(_hit(alt[conf], 1).mean()) if conf.any() else float("nan"),
+        "hit1_uncertain": float(_hit(alt[~conf], 1).mean()) if (~conf).any() else float("nan"),
+        "n_confident": int(conf.sum()), "n_uncertain": int((~conf).sum()),
+        "oov_flagged_uncertain": float((oov["top_image_cos"] < th.image_confident_cos).mean()) if len(oov) else float("nan"),
+    }  # fmt: skip
 
 
 def guard_table(prod: pd.DataFrame, th: Thresholds) -> pd.DataFrame:
@@ -375,16 +517,23 @@ def guard_table(prod: pd.DataFrame, th: Thresholds) -> pd.DataFrame:
         "calibrated (this run)": answers(test, th),
     }
     rows = []
-    for policy, pred in policies.items():
-        row = {"policy": policy}
+    for (policy, pred), phrasing in [
+        (p, ph) for p in policies.items() for ph in ("bare", "phrased")
+    ]:
+        row = {"policy": policy, "phrasing": phrasing}
         for kind in KINDS:
-            mask = test["kind"] == kind
+            # photo queries have no phrasing variant: show them on the bare row only
+            mask = (test["kind"] == kind) & (
+                test["phrasing"].eq(phrasing) if kind in TEXT_KINDS else phrasing == "bare"
+            )
             n = int(mask.sum())
             k = int(pred[mask].sum()) if kind in ANSWERABLE else int((~pred[mask]).sum())
             row[kind] = rate_ci(k, n)
             row[f"{kind}_rate"] = k / n if n else float("nan")
-        ans = test["kind"].isin(ANSWERABLE)
-        row["balanced"] = _balanced(pred, ans)
+        sel = (
+            test["phrasing"].eq(phrasing) if phrasing == "phrased" else test["phrasing"].eq("bare")
+        )
+        row["balanced"] = _balanced(pred[sel], test["kind"].isin(ANSWERABLE)[sel])
         rows.append(row)
     return pd.DataFrame(rows)
 
@@ -395,25 +544,39 @@ def run_results(index: Index, out: Path, cache_dir: Path, n: int = 300, seed: in
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     queries, notes = build_queries(index, n=n, seed=seed)
-    qimages = QueryImages(index, [q.image_ref for q in queries if q.image_ref], cache_dir)
+    refs = [q.image_ref for q in queries if q.image_ref]
+    log.info("%d queries; fetching %d query images", len(queries), len(set(refs)))
+    qimages = QueryImages(index, refs, cache_dir)
     df = run_retrieval(index, queries, qimages)
-    sweep, weight = fit_fusion_weight(df)
+    bare_df = df[df["phrasing"] == "bare"]
+    text_sweep, text_config = fit_text_config(bare_df)
+    sweep, weight = fit_fusion_weight(bare_df)
+    is_text = df["kind"].isin(TEXT_KINDS)
+    df.loc[is_text, "production"] = df.loc[is_text, "config"] == text_config
     fused = df["kind"] == "image_alt_text"
     df.loc[fused, "production"] = df.loc[fused, "config"] == f"fusion@{weight:g}"
-    # the weight was chosen on dev, so photo + words is reported on test only
-    shown = ~fused | (df["config"].isin(["image", f"fusion@{weight:g}"]) & (df["split"] == "test"))
-    metrics = retrieval_metrics(df[shown])
+    # Both choices were made on dev, so every retrieval number is reported on test.
+    test = bare_df[bare_df["split"] == "test"]
+    shown = ~test["kind"].eq("image_alt_text") | test["config"].isin(
+        ["image", f"fusion@{weight:g}"]
+    )
+    metrics = retrieval_metrics(test[shown])
     prod = df[df["production"]].copy()
+    clip_cos = df[df["config"] == "dense"].set_index("qid")["top_text_cos"]
+    prod["clip_text_cos"] = prod["qid"].map(clip_cos)
     th, calib = calibrate(prod)
     th.fusion_weight = weight
+    th.dense_weight = TEXT_CONFIGS[text_config]
     th.index_fingerprint = index.manifest["fingerprint"]
     gtable = guard_table(prod, th)
+    photo = photo_confidence(prod, th)
     if write_guard:
         th.save(index.dir / CALIBRATION_FILE)
+    others = [c for c in ("dense", "hybrid@0.5", "bm25") if c != text_config]
     comparisons = [c for c in (
-        paired(df, "text_name", "hybrid", "dense"), paired(df, "text_name", "hybrid", "bm25"),
-        paired(df, "text_category", "hybrid", "dense"),
-        paired(df[df["split"] == "test"], "image_alt_text", f"fusion@{weight:g}", "image"),
+        *(paired(test, "text_name", text_config, o) for o in others),
+        *(paired(test, "text_category", text_config, o) for o in others),
+        paired(test, "image_alt_text", f"fusion@{weight:g}", "image"),
     ) if c]  # fmt: skip
 
     alt = df[(df["kind"] == "image_alt") & (df["config"] == "image")]
@@ -432,16 +595,23 @@ def run_results(index: Index, out: Path, cache_dir: Path, n: int = 300, seed: in
         "alt_image_hit1_excluding_near_identical": float(_hit(alt_far, 1).mean()) if len(alt_far) else None,
         "runtime_s": round(time.perf_counter() - t0, 1),
     }  # fmt: skip
-    for r in metrics.itertuples():
-        config = "fusion" if r.config.startswith("fusion@") else r.config
-        summary[f"{r.kind}_{config}_hit1"] = r.hit1
-        summary[f"{r.kind}_{config}_hit5"] = r.hit5
+    served = {text_config, f"fusion@{weight:g}", "image"}
+    for r in metrics.itertuples():  # test split; "served" = the configuration in production
+        summary[f"{r.kind}_{r.config.replace('@', '_')}_hit1"] = r.hit1
+        if r.config in served and not (r.kind == "image_alt_text" and r.config == "image"):
+            summary[f"{r.kind}_served_hit1"] = r.hit1
+            summary[f"{r.kind}_served_hit5"] = r.hit5
     summary["fusion_weight"] = weight
-    cal = gtable[gtable["policy"] == "calibrated (this run)"].iloc[0]
-    v1 = gtable[gtable["policy"] == "v1: cosine >= 0.25"].iloc[0]
-    for kind in KINDS:
-        summary[f"guard_test_{kind}"] = cal[f"{kind}_rate"]
-        summary[f"v1_test_{kind}"] = v1[f"{kind}_rate"]
+    summary["text_config"] = text_config
+    summary["dense_weight"] = TEXT_CONFIGS[text_config]
+    summary["photo_confidence"] = photo
+    for phrasing, suffix in (("bare", ""), ("phrased", "_phrased")):
+        rows_ = gtable[gtable["phrasing"] == phrasing].set_index("policy")
+        for kind in KINDS:
+            summary[f"guard_test_{kind}{suffix}"] = rows_.loc[
+                "calibrated (this run)", f"{kind}_rate"
+            ]
+            summary[f"v1_test_{kind}{suffix}"] = rows_.loc["v1: cosine >= 0.25", f"{kind}_rate"]
 
     df.to_csv(out / "retrieval_by_query.csv", index=False)
     metrics.to_csv(out / "retrieval_metrics.csv", index=False)
@@ -449,14 +619,41 @@ def run_results(index: Index, out: Path, cache_dir: Path, n: int = 300, seed: in
     pd.DataFrame(comparisons).to_csv(out / "paired_comparisons.csv", index=False)
     (out / "summary.json").write_text(json.dumps(summary, indent=2, default=float))
     sweep.to_csv(out / "fusion_weight_sweep.csv", index=False)
+    text_sweep.to_csv(out / "text_config_sweep.csv", index=False)
+    latency = measure_latency(index, queries, qimages, weight, TEXT_CONFIGS[text_config])
+    latency.to_csv(out / "latency.csv", index=False)
     (out / "RESULTS.md").write_text(_results_md(index, q, queries, notes, metrics, comparisons,
-                                                gtable, th, calib, prod, summary, sweep))  # fmt: skip
+                                                gtable, th, calib, latency, summary, sweep,
+                                                text_sweep, text_config, photo))  # fmt: skip
     return summary
 
 
+def measure_latency(
+    index: Index,
+    queries: list[Query],
+    qimages: QueryImages,
+    weight: float,
+    dense_weight: float = 0.5,
+    n: int = 100,
+) -> pd.DataFrame:
+    """Per-query latency as served: a fresh retriever, nothing pre-encoded."""
+    retriever = Retriever(index, fusion_weight=weight, dense_weight=dense_weight)
+    rows = []
+    for kind in ("text_name", "image_alt", "image_alt_text"):
+        for q in [x for x in queries if x.kind == kind][:n]:
+            image = qimages.get(q.image_ref) if q.image_ref else None
+            if q.image_ref and image is None:
+                continue
+            t = time.perf_counter()
+            r = retriever.search(q.text, image, k=5)
+            rows.append({"route": r.route, "latency_ms": (time.perf_counter() - t) * 1000})
+    return pd.DataFrame(rows, columns=["route", "latency_ms"])
+
+
 def _results_md(
-    index, q, queries, notes, metrics, comparisons, gtable, th, calib, prod, summary, sweep
-) -> str:
+    index, q, queries, notes, metrics, comparisons, gtable, th, calib, latency, summary, sweep,
+    text_sweep, text_config, photo,
+) -> str:  # fmt: skip
     m = index.manifest
     c = m["counts"]
     parts = [
@@ -507,8 +704,16 @@ def _results_md(
                 [
                     k,
                     d,
-                    sum(1 for x in queries if x.kind == k and x.split == "dev"),
-                    sum(1 for x in queries if x.kind == k and x.split == "test"),
+                    sum(
+                        1
+                        for x in queries
+                        if x.kind == k and x.split == "dev" and x.phrasing == "bare"
+                    ),
+                    sum(
+                        1
+                        for x in queries
+                        if x.kind == k and x.split == "test" and x.phrasing == "bare"
+                    ),
                 ]
                 for k, d in KINDS.items()
             ],
@@ -521,13 +726,16 @@ def _results_md(
         "also an indexed product's photo; "
         f"{len(notes['oov_other_collisions_dropped'])} out-of-catalog queries that collide with "
         f"the catalog ({', '.join(notes['oov_other_collisions_dropped']) or 'none'}). "
-        f"Query images that could not be fetched: {summary['query_image_failures']}.",
+        f"Query images that could not be fetched: {summary['query_image_failures']}. "
+        'Each text query also runs once inside a question ("Is the ... in stock?", '
+        '"I\'m looking for the ... for my nephew"); those phrased copies are used only by the '
+        "guard, and their templates are not the end-to-end ones.",
         "",
-        "## Retrieval (k = 10)",
+        "## Retrieval (test split, k = 10)",
         "",
-        "Dev + test, except `image_alt_text` (test only: its fusion weight is chosen on dev). "
-        "Category rows: Hit@1 = the top product is in the category; the Hit@5 column holds "
-        "precision@5 (share of the top 5 in the category).",
+        "The text configuration and the photo + words weight are chosen on dev (sweeps below), "
+        "so everything here is on test. Category rows: Hit@1 = the top product is in the "
+        "category; the Hit@5 column holds precision@5 (share of the top 5 in the category).",
         "",
         md_table(
             ["kind", "config", "n", "Hit@1 (95% CI)", "Hit@5", "MRR@10"],
@@ -544,7 +752,25 @@ def _results_md(
             ],
         ),  # fmt: skip
         "",
-        "Paired comparisons on the same queries (Hit@1, exact McNemar):",
+        f"Text: CLIP's share of the RRF vote with BM25 (0 = BM25 only, 1 = CLIP only). "
+        f"Chosen on dev by mean Hit@1 over name and category lookup: `{text_config}`.",
+        "",
+        md_table(
+            ["config", "CLIP share", "dev name", "dev category", "test name", "test category"],
+            [
+                [
+                    r.config + (" (chosen)" if r.config == text_config else ""),
+                    f"{r.dense_weight:g}",
+                    pct(r.dev_name),
+                    pct(r.dev_category),
+                    pct(r.test_name),
+                    pct(r.test_category),
+                ]
+                for r in text_sweep.itertuples()
+            ],
+        ),  # fmt: skip
+        "",
+        "Paired comparisons on the same test queries (Hit@1, exact McNemar):",
         "",
         md_table(
             ["kind", "A", "B", "n", "A", "B", "only A", "only B", "p"],
@@ -585,21 +811,53 @@ def _results_md(
         "",
         "## Guard (test split)",
         "",
-        f"Fitted on the dev split: product-word overlap >= {th.min_overlap:.2f}, text cosine >= "
-        f"{th.text_cos:.3f}, image cosine >= {th.image_cos:.3f} (dev balanced accuracy: text "
-        f"{calib['text_dev_balanced_acc']:.3f}, image {calib['image_dev_balanced_acc']:.3f}). "
-        "Answerable kinds show the share passed to the model; out-of-catalog kinds show the "
-        "share refused.",
+        f"Fitted on dev: refuse as many out-of-catalog queries as possible while passing at "
+        f"least {calib['min_pass']:.0%} of in-catalog ones, bare and phrased queries together. "
+        f"A text query passes if >= {th.min_overlap:.2f} of its product words are in a top-5 "
+        f"product's name or category, or >= {min(th.min_coverage, 1.0):.2f} of a top-5 product's "
+        "short name is in the query"
+        + (" (coverage check off)" if th.min_coverage > 1 else "")
+        + f", and the text cosine is >= {th.text_cos:.3f}. Photos: image cosine >= "
+        f"{th.image_cos:.3f} (dev: text refuses {pct(calib['text_dev_refused'])} and passes "
+        f"{pct(calib['text_dev_passed'])}; image refuses {pct(calib['image_dev_refused'])} and "
+        f"passes {pct(calib['image_dev_passed'])}). Answerable kinds show the share passed to "
+        "the model; out-of-catalog kinds show the share refused.",
         "",
         md_table(
-            ["policy", *KINDS, "balanced acc."],
+            ["policy", "phrasing", *KINDS, "balanced acc."],
             [
-                [r["policy"], *[r[k] for k in KINDS], f"{r['balanced']:.3f}"]
+                [r["policy"], r["phrasing"], *[r[k] for k in KINDS], f"{r['balanced']:.3f}"]
                 for _, r in gtable.iterrows()
             ],
         ),  # fmt: skip
         "",
-        "## Retrieval latency (encode + search, per query)",
+        "## Photo answers (test split)",
+        "",
+        "A photo of a product the catalog does not carry is about as close to its nearest "
+        "catalog photo as a second photo of a product it does carry, so a threshold cannot "
+        "refuse one without refusing the other (table above). The image cosine does predict "
+        f"whether the top match is right: above {photo['threshold']:.3f} (fitted on dev for "
+        f">= {PHOTO_PRECISION:.0%} top-1 precision) an answer is confident; below it the answer "
+        "is flagged `uncertain_image` and the model is told to present the closest items "
+        "instead of naming the product.",
+        "",
+        md_table(
+            ["", ""],
+            [
+                [
+                    "in-catalog photos answered confidently",
+                    f"{pct(photo['in_catalog_confident_share'])} ({photo['n_confident']})",
+                ],
+                ["Hit@1 when confident", pct(photo["hit1_confident"])],
+                [
+                    "Hit@1 when flagged uncertain",
+                    f"{pct(photo['hit1_uncertain'])} ({photo['n_uncertain']})",
+                ],
+                ["out-of-catalog photos flagged uncertain", pct(photo["oov_flagged_uncertain"])],
+            ],
+        ),  # fmt: skip
+        "",
+        "## Retrieval latency (encode + search, per query, as served)",
         "",
         md_table(
             ["route", "n", "p50 ms", "p95 ms"],
@@ -610,7 +868,7 @@ def _results_md(
                     stats.percentile(g["latency_ms"].tolist(), 0.5),
                     stats.percentile(g["latency_ms"].tolist(), 0.95),
                 ]
-                for route, g in prod.groupby("route")
+                for route, g in latency.groupby("route")
             ],
         ),  # fmt: skip
         "",
@@ -706,7 +964,11 @@ def grade(item: dict, ans, index: Index) -> tuple[bool, str]:
     if ans.status == "error":
         return False, "error"
     if item["gold_id"] is None:
-        return (True, "ok") if not cited else (False, "answered_out_of_catalog")
+        if not cited:
+            return True, "ok"
+        if "uncertain_image" in ans.flags:  # "may not be carried; the closest items are ..."
+            return True, "hedged"
+        return False, "answered_out_of_catalog"
     if not cited:
         return False, "refused"
     if item["gold_id"] not in cited:
@@ -735,7 +997,10 @@ def run_e2e(assistant: Assistant, items: list[dict], cache_dir: Path) -> pd.Data
         assistant.index, [i["image_ref"] for i in items if i.get("image_ref")], cache_dir
     )
     rows = []
-    for it in items:
+    t0 = time.perf_counter()
+    for i, it in enumerate(items, start=1):
+        if i % 10 == 0:
+            log.info("eval: %d/%d questions (%.0fs)", i, len(items), time.perf_counter() - t0)
         image = qimages.get(it["image_ref"]) if it.get("image_ref") else None
         if it.get("image_ref") and image is None:
             continue
@@ -752,10 +1017,18 @@ def run_e2e(assistant: Assistant, items: list[dict], cache_dir: Path) -> pd.Data
         except Exception as exc:  # one bad reply must not lose the whole run
             ans = Answer("error", f"{type(exc).__name__}: {exc}", flags=["exception"])
         ok, mode = grade(it, ans, assistant.index)
+        cited = [s["id"] for s in ans.sources]
+        # the harmful case: naming a product with confidence, and it is not the one asked about
+        confident_wrong = (
+            bool(cited)
+            and "uncertain_image" not in ans.flags
+            and (it["gold_id"] is None or it["gold_id"] not in cited)
+        )
         rows.append({
             "qid": it["qid"], "kind": it["kind"], "question": it["question"], "gold_id": it["gold_id"],
             "status": ans.status, "route": ans.route, "cited": ";".join(s["id"] for s in ans.sources),
-            "correct": ok, "outcome": mode, "flags": ";".join(ans.flags), "answer": ans.text,
+            "correct": ok, "outcome": mode, "confident_wrong": confident_wrong,
+            "flags": ";".join(ans.flags), "answer": ans.text,
             "latency_ms": (time.perf_counter() - t) * 1000, "llm_ms": ans.timings_ms.get("llm"),
         })  # fmt: skip
     return pd.DataFrame(rows)
@@ -774,6 +1047,8 @@ def write_e2e(df: pd.DataFrame, out: Path, model: str, guard_on: bool, encoder: 
         "unsupported_claim_rate": float(unsupported / len(answered)) if len(answered) else None,
         "bad_json": int(df["flags"].str.contains("llm_bad_json").sum()),
         "invalid_citations": int(df["flags"].str.contains("invalid_citation").sum()),
+        "confidently_wrong": float(df["confident_wrong"].mean()) if len(df) else None,
+        "photo_confidently_wrong": float(df.loc[df["kind"].isin(["qa_image_price", "qa_oov_image"]), "confident_wrong"].mean()) if df["kind"].isin(["qa_image_price", "qa_oov_image"]).any() else None,
         "latency_p50_ms": stats.percentile(df["latency_ms"].tolist(), 0.5),
         "latency_p95_ms": stats.percentile(df["latency_ms"].tolist(), 0.95),
         "by_kind": {k: float(g["correct"].mean()) for k, g in df.groupby("kind")},
@@ -786,24 +1061,30 @@ def write_e2e(df: pd.DataFrame, out: Path, model: str, guard_on: bool, encoder: 
             continue
         oc = g["outcome"].value_counts()
         rows.append([kind, len(g), rate_ci(int(g["correct"].sum()), len(g)),
-                     *(int(oc.get(x, 0)) for x in ("refused", "wrong_product", "missing_value", "answered_out_of_catalog", "error"))])  # fmt: skip
+                     *(int(oc.get(x, 0)) for x in ("hedged", "refused", "wrong_product", "missing_value", "answered_out_of_catalog", "error")),
+                     int(g["confident_wrong"].sum())])  # fmt: skip
     md = "\n".join(
         [
             f"# End-to-end evaluation: {model}" + ("" if guard_on else " (guard off)"),
             "",
             f"Generated by `mpr eval` on {summary['date']}; encoder `{encoder}`; {len(df)} questions "
-            "about test-split products. Correct = cites the gold product and states the gold value.",
+            "about test-split products. Correct = cites the gold product and states the gold value; "
+            "for out-of-catalog questions, cites nothing, or (photos) is flagged `uncertain_image` "
+            "and told to say the photo may show a product the catalog does not carry (hedged). "
+            "Confidently wrong = cites a product that is not the one asked about, without that flag.",
             "",
             md_table(
                 [
                     "kind",
                     "n",
                     "correct (95% CI)",
+                    "hedged (correct)",
                     "refused",
                     "wrong product",
                     "missing value",
                     "answered out-of-catalog",
                     "error",
+                    "confidently wrong",
                 ],
                 rows,
             ),
@@ -812,7 +1093,14 @@ def write_e2e(df: pd.DataFrame, out: Path, model: str, guard_on: bool, encoder: 
                 ["", ""],
                 [
                     ["answerable questions correct", pct(summary["answerable_correct"])],
-                    ["out-of-catalog questions refused", pct(summary["out_of_catalog_refused"])],
+                    [
+                        "out-of-catalog questions refused or hedged",
+                        pct(summary["out_of_catalog_refused"]),
+                    ],
+                    [
+                        "photo questions answered confidently wrong",
+                        pct(summary["photo_confidently_wrong"]),
+                    ],
                     [
                         "answers with a price or URL not in the context",
                         pct(summary["unsupported_claim_rate"]),

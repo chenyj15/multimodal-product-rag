@@ -55,9 +55,12 @@ CALIBRATION_FILE = "calibration.json"
 @dataclass
 class Thresholds:
     min_overlap: float = 0.5  # share of the query's product words found in a top-k product
+    min_coverage: float = 1.0  # ... or share of a top-k product's short name found in the query
     text_cos: float = 0.0  # top dense cosine for text queries
     image_cos: float = 0.0  # top image cosine for image queries
     fusion_weight: float = DEFAULT_FUSION_WEIGHT  # image+text re-ranking, see retrieve.py
+    dense_weight: float = 0.5  # text route: CLIP's share of the RRF vote, the rest is BM25
+    image_confident_cos: float = 0.0  # photo answers below this are flagged uncertain_image
     source: str = "default (uncalibrated)"
     index_fingerprint: str = ""  # the build it was fitted on
 
@@ -83,7 +86,10 @@ class Thresholds:
 
 
 def _text_ok(r: Retrieval, th: Thresholds) -> tuple[bool, str]:
-    if r.signals.get("max_overlap", 0.0) < th.min_overlap:
+    eps = 1e-3  # thresholds are stored rounded; 2/3 must pass a 0.6667 threshold
+    words_match = r.signals.get("max_overlap", 0.0) >= th.min_overlap - eps
+    names_match = r.signals.get("max_coverage", 0.0) >= th.min_coverage - eps
+    if not (words_match or names_match):
         return False, "no_keyword_match"
     if r.signals.get("top_text_cos", 1.0) < th.text_cos:
         return False, "low_text_similarity"

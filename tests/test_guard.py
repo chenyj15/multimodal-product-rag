@@ -47,3 +47,16 @@ def test_thresholds_round_trip(tmp_path):
     th.save(tmp_path / guard.CALIBRATION_FILE)
     assert guard.Thresholds.load(tmp_path) == th
     assert guard.Thresholds.load(tmp_path / "missing").source.startswith("default")
+
+
+def test_extra_words_in_the_question_do_not_cause_a_refusal(built):
+    """Strict word overlap alone refuses "What category is the X listed in?"; the coverage
+    check (all of a product's short name is in the question) lets it through."""
+    strict = guard.Thresholds(min_overlap=1.0, min_coverage=1.01)
+    both = guard.Thresholds(min_overlap=1.0, min_coverage=1.0)
+    r = Retriever(built.index())
+    p = built.index().products.iloc[5]
+    q = r.search(f"What category is the {p.short_name} listed in, for my nephew?")
+    assert guard.decide(q, strict)[0] is False
+    assert guard.decide(q, both) == (True, "ok")
+    assert guard.decide(r.search("Do you have the Samsung Galaxy S21 Ultra?"), both)[0] is False

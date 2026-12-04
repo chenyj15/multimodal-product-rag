@@ -27,8 +27,15 @@ No language model. Up to 300 queries per kind (`--n`).
 | `oov_text_other` | `src/mpr/data/out_of_catalog.yml`: famous products + non-shopping requests | nothing | dropped if all its product words appear in one indexed product |
 | `oov_image_holdout` | primary photo of a held-out product | nothing | the "mixer → toy smoothie set" case; dropped if the same photo URL belongs to an indexed product (variants often share one) |
 
-Text queries run with three configurations (`dense`, `bm25`, `hybrid`), and photo + words
-queries with the photo alone and with each fusion weight. The paired comparisons use exact
+Every text query also runs once inside a question ("Is the X in stock?", "I'm looking for
+the X for my nephew", …). These phrased copies are used only to fit and report the guard.
+Their templates are deliberately different from the end-to-end questions, so the
+end-to-end run tests phrasings the guard has not seen.
+
+Text queries run with five configurations: CLIP's share of the RRF vote is 0 (`bm25`), 0.1,
+0.25, 0.5 or 1 (`dense`). Photo + words queries run with the photo alone and with each
+fusion weight. The served text configuration and fusion weight are chosen on dev, so the
+retrieval tables and the paired comparisons are on the test split. The paired comparisons use exact
 McNemar on Hit@1 for the same queries. The intervals are Wilson 95%. Searches return the top
 10 for the ranking metrics. The guard's signals (word overlap, number of hits) are taken from
 the top `MPR_TOP_K` (5), the same as what the assistant serves.
@@ -39,8 +46,13 @@ passed to the model; for out-of-catalog kinds it is the share refused. Rows:
 - `no guard`: everything goes to the model.
 - `v1: cosine >= 0.25`: the first version's rule.
 - `default thresholds`: `min_overlap = 0.5`, cosines unconstrained.
-- `calibrated (this run)`: fitted on dev and saved to `calibration.json`, which the
-  assistant then serves with.
+- `calibrated (this run)`: fitted on dev (most out-of-catalog refusals subject to ≥ 90% of
+  in-catalog queries passed) and saved to `calibration.json`, which the assistant then
+  serves with.
+
+**Photo answers.** For photo queries `RESULTS.md` also reports the fitted confidence level.
+It shows how many in-catalog photos are answered confidently, Hit@1 for confident and for
+uncertain answers, and how many out-of-catalog photos get the `uncertain_image` hedge.
 
 ## End-to-end benchmark: `make eval`
 
@@ -58,7 +70,12 @@ except `qa_followup`.
 | `qa_oov_image` | photo of a held-out product + "What is this product and how much is it?" | cites nothing |
 
 A wrong answer gets one outcome: `refused`, `wrong_product`, `missing_value`,
-`answered_out_of_catalog` or `error`. Each run also reports:
+`answered_out_of_catalog` or `error`. For a photo of a product the catalog does not carry,
+a `hedged` answer also counts as correct. Such an answer is flagged `uncertain_image`, and
+the model was told to say the photo may show a product the catalog does not carry, then
+list the closest items. The model never sees the photo, so it cannot judge the match
+itself. The column that matters most for photos is **confidently wrong**: the answer cites
+a product that is not the one asked about, and there is no uncertainty flag. Each run also reports:
 
 - **Unsupported claims:** the share of answered replies with a price or URL that is not in
   the context.

@@ -11,12 +11,14 @@ label from the catalog, so the numbers can be checked and rerun.
 - **Catalog pipeline:** the raw 28-column CSV becomes a clean product table plus a
   reason-coded quarantine. A quality gate rejects a file in the wrong layout with exit code 3.
   Images and embeddings are cached, and rebuilding an unchanged catalog is skipped.
-- **Retrieval:** text goes through CLIP text embeddings and BM25 fused with RRF; a photo goes
-  through a CLIP image index. With a photo plus words, the photo picks the candidates and the
+- **Retrieval:** text goes through BM25 and CLIP text embeddings fused with RRF, with CLIP's
+  share of the vote chosen on a dev split; a photo goes through a CLIP image index. With a photo plus words, the photo picks the candidates and the
   words re-rank them (plain RRF of the two lists made things worse, see
   [DESIGN §5](docs/DESIGN.md#5-retrieval)).
-- **Guard:** thresholds on word overlap, text cosine and image cosine, fitted on a dev split.
-  5% of products are kept out of the index so that "we don't carry that" can be measured.
+- **Guard:** thresholds on word overlap, text cosine and image cosine, fitted on a dev split
+  to refuse as many out-of-catalog queries as possible while passing ≥ 90% of in-catalog
+  ones. 5% of products are kept out of the index so that "we don't carry that" can be
+  measured. Photo answers below a fitted confidence level are flagged and hedged instead.
 - **Answers:** JSON with citations that are checked against the retrieved products. A price
   or URL that is not in the context gets flagged. Follow-ups resolve to the product just
   discussed. PII is redacted before retrieval and before the model sees the question. Every
@@ -30,17 +32,22 @@ How the benchmark is built and graded: **[docs/EVALUATION.md](docs/EVALUATION.md
 
 ## Results on real data
 
-_Pending the first full run._ `make real results eval` writes every number below into
-[docs/results/](docs/results/README.md); none of them are typed by hand.
+Data: the Amazon Product Dataset 2020 sample. Retrieval: CLIP ViT-B/32 for photos and BM25
+for text. End-to-end model: `qwen2.5:3b` through Ollama on a laptop. Numbers are on the
+test split; everything tuned was tuned on dev.
 
 | | |
 |---|---|
-| Catalog | raw rows → indexed / held out / quarantined (by reason) |
-| Text lookup | Hit@1 of hybrid vs CLIP-only vs BM25-only, paired test |
-| Photo lookup | Hit@1 on second listing photos, and how many of those are near-copies |
-| Photo + words | Hit@1 vs photo only, fusion weight chosen on dev |
-| Guard (test split) | out-of-catalog refused / in-catalog passed, vs the first version's 0.25 rule |
-| End to end | gpt-4o-mini and a local 7B: correct, refused, unsupported claims, latency |
+| Catalog | 10,002 rows → 8,704 indexed + 468 held out; 830 quarantined (no category); 8,678 photos indexed, 12 failed (8 × HTTP 404, 4 × placeholder pixel) |
+| Text lookup | BM25 alone: **96.1%** Hit@1 on product names. CLIP text: 73.4%; a 50/50 hybrid: 84.4% (paired p < 1e-5). Dev chose BM25 only |
+| Photo lookup | **36.3%** Hit@1 on a listing's second photo; **47.3%** with the category name added (16 fixed, 0 broken, p = 3e-5) |
+| Not carried, by name | 93% of held-out product names and 100% of famous out-of-catalog products refused, with 100% of in-catalog names answered. The first version's 0.25 rule refused **0%** |
+| Not carried, by photo | not separable by image similarity: held-out photos score as high as real ones. The cosine does predict correctness: 81.5% Hit@1 above the fitted line vs 26.1% below, and 72% of held-out photos get an "uncertain" hedge |
+| End to end (3B, local) | text questions **79 / 80** correct; out-of-catalog **40 / 40** refused or hedged; photo prices 4 / 20; 1 of 40 photo answers confidently wrong; **0** invented prices or links; p50 8.5 s |
+
+Write-up: **[docs/FINDINGS.md](docs/FINDINGS.md)**. `make results` and `make eval-ollama`
+regenerate every number into [docs/results/](docs/results/RESULTS.md)
+([end-to-end runs](docs/results/E2E_RUNS.md)).
 
 ## What the sample run proves
 
@@ -68,7 +75,7 @@ git clone https://github.com/chenyj15/multimodal-product-rag.git
 cd multimodal-product-rag
 python3.11 -m venv .venv && source .venv/bin/activate
 make install-light   # everything except torch
-make test            # 69 tests, ~10 s
+make test            # 74 tests, ~10 s
 make run-sample      # build the sample index, run the retrieval benchmark
 make rerun-sample    # skipped: nothing changed
 make broken-demo     # wrong layout -> exit code 3
@@ -186,10 +193,12 @@ docs/                 design, evaluation, generated results
 - [x] Guard fitted on a dev split; held-out products as negatives
 - [x] Cited answers with citation and grounding checks, follow-ups, PII redaction
 - [x] OpenAI and Ollama clients, FastAPI, Streamlit, CI
-- [ ] First full run on the real catalog and a findings write-up
-- [ ] A hand-written question set from real shopping queries
-- [ ] CLIP text → image channel for text queries
-- [ ] Claim-level grounding check for features
+- [x] First full run on the real catalog and a findings write-up
+- [ ] Deterministic "closest items" reply for uncertain photos (the 3B model refused instead of hedging)
+- [ ] A vision model that checks the top match against the photo ("do we carry it?" for photos)
+- [ ] Same benchmark with `gpt-4o-mini`, to separate model effects from retrieval effects
+- [ ] A hand-written question set from real shopping queries; CLIP text → image for descriptive queries
+- [ ] Grounding check for category names and features, not only prices and URLs
 
 ## Origin
 

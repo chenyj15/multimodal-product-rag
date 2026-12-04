@@ -101,7 +101,7 @@ def _encode_images(
     vectors: dict[str, np.ndarray] = {}
     failed: dict[str, str] = {}
     todo = []
-    for ref in refs:
+    for ref in dict.fromkeys(refs):  # variants often share one photo: encode it once
         k = cache.key(enc.name, "image", ref)
         if k in cache.vecs:
             vectors[ref] = cache.vecs[k]
@@ -229,6 +229,7 @@ def build(
         "fingerprint": fp,
         "catalog_file": catalog_path.name,
         "catalog_dir": str(catalog_path.resolve().parent),  # base for relative image paths
+        "catalog_dir_in_repo": _relative_to_root(catalog_path.resolve().parent),
         "catalog_sha256": catalog_sha,
         "encoder": enc.name,
         "encoder_alias": encoder_name,
@@ -258,6 +259,15 @@ def build(
     tmp.write_text(json.dumps(manifest, indent=2))
     tmp.replace(manifest_path)  # written last: a folder with a manifest is complete
     return BuildResult("built", manifest)
+
+
+def _relative_to_root(path: Path) -> str | None:
+    from mpr.config import ROOT
+
+    try:
+        return str(path.relative_to(ROOT.resolve()))
+    except ValueError:
+        return None
 
 
 class IndexNotBuilt(FileNotFoundError):
@@ -291,6 +301,17 @@ class Index:
         self.image_product_rows = self.image_rows["product_row"].to_numpy()
 
     @property
+    def catalog_dir(self) -> Path:
+        """Where relative image paths resolve; survives moving or re-cloning the repo."""
+        from mpr.config import ROOT
+
+        absolute = Path(self.manifest.get("catalog_dir", "."))
+        rel = self.manifest.get("catalog_dir_in_repo")
+        if not absolute.exists() and rel is not None and (ROOT / rel).exists():
+            return ROOT / rel
+        return absolute
+
+    @property
     def encoder_name(self) -> str:
         return self.manifest["encoder"]
 
@@ -311,6 +332,13 @@ class Index:
             set(tokens(f"{n} {c}"))
             for n, c in zip(self.products["name"], self.products["category_path"], strict=True)
         ]
+
+    @cached_property
+    def short_tokens(self) -> list[set[str]]:
+        """Per product: product words of its short name, for the guard's coverage check."""
+        from mpr.text import content_tokens
+
+        return [content_tokens(s) for s in self.products["short_name"]]
 
     def quality(self) -> dict:
         return json.loads((self.dir / "quality.json").read_text())

@@ -92,7 +92,7 @@ def main() -> None:
     except IndexNotBuilt as exc:
         st.error(str(exc))
         return
-    base = Path(assistant.index.manifest.get("catalog_dir", ".")) if assistant else Path(".")
+    base = assistant.index.catalog_dir if assistant else Path(".")
 
     with st.sidebar:
         if assistant:
