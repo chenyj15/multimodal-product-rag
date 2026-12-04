@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multimodal-product-rag"
+version = "0.1.0"
+description = "Catalog-grounded shopping assistant: CLIP + BM25 retrieval over FAISS, a calibrated refusal guard, cited answers, and a measured evaluation."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "pyarrow>=14",
+    "faiss-cpu>=1.8",
+    "pillow>=10",
+    "requests>=2.31",
+    "pyyaml>=6",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+# The real encoder. Not needed for tests or the sample run (they use the hash encoder).
+clip = ["torch>=2.2", "transformers>=4.43"]
+app = ["streamlit>=1.43"]  # chat_input(accept_file=...)
+dev = ["pytest>=8", "ruff==0.17.6", "httpx>=0.27"]  # ruff pinned: format check in CI
+
+[project.scripts]
+mpr = "mpr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mpr = ["data/*.yml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: lint, tests, sample pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install (no torch; the sample uses the hash encoder)
+        run: pip install -e ".[app,dev]"
+
+      - name: Lint
+        run: make lint
+
+      - name: Test
+        run: make test
+
+      - name: Sample pipeline end to end
+        run: |
+          make run-sample
+          make rerun-sample | tee rerun.log
+          grep -q "skipped" rerun.log
+          make broken-demo
+          make eval-sample
+          cat out/sample-results/RESULTS.md >> "$GITHUB_STEP_SUMMARY"
+          cat out/sample-results/E2E_RUNS.md >> "$GITHUB_STEP_SUMMARY"

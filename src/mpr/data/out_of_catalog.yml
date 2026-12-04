@@ -1,0 +1,46 @@
+# Text queries for products the catalog should not carry, plus a few non-shopping requests.
+# The evaluation drops any query whose product words all appear in one indexed product
+# (a collision with the catalog) and reports how many it dropped.
+products:
+  - Samsung Galaxy S21 Ultra
+  - iPhone 15 Pro Max
+  - Apple AirPods Pro
+  - Amazon Echo Dot 4th generation
+  - Google Nest Mini smart speaker
+  - Dyson V11 cordless vacuum
+  - Instant Pot Duo 7-in-1 pressure cooker
+  - Nespresso Vertuo coffee machine
+  - KitchenAid Artisan stand mixer
+  - Ninja Foodi air fryer
+  - Nike Air Max 270 running shoes
+  - Adidas Ultraboost 22
+  - Levi's 501 original jeans
+  - Kindle Paperwhite e-reader
+  - Bose QuietComfort 45 headphones
+  - Sony WH-1000XM5 headphones
+  - Nintendo Switch OLED console
+  - PlayStation 5 DualSense controller
+  - Fitbit Charge 5 fitness tracker
+  - Garmin Forerunner 255 watch
+  - Canon EOS R6 mirrorless camera
+  - GoPro Hero 11 action camera
+  - iRobot Roomba i7 robot vacuum
+  - Peloton exercise bike
+  - Yeti Rambler 20 oz tumbler
+  - Michelin Pilot Sport 4 tires
+  - Purina Pro Plan dog food
+  - Tide Pods laundry detergent
+  - Colgate Total toothpaste
+  - Neutrogena sunscreen SPF 50
+  - MacBook Air M2 laptop
+  - Dell XPS 13 laptop
+  - Logitech MX Master 3 mouse
+  - Samsung 65 inch QLED TV
+  - Ray-Ban Wayfarer sunglasses
+  - Rolex Submariner watch
+other:
+  - car insurance quote
+  - cheap flights to Paris
+  - weather forecast for tomorrow
+  - best pizza near me
+  - reset my account password
