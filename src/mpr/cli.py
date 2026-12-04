@@ -218,7 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    logging.getLogger("faiss").setLevel(logging.WARNING)
+    for noisy in ("faiss", "httpx", "httpx2", "httpcore", "huggingface_hub", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     return args.fn(args)
 
 

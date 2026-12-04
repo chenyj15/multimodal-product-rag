@@ -97,6 +97,11 @@ make app
 If many images failed on a flaky connection, run `mpr build --force`. Downloads and embeddings
 are cached, so only the failures are fetched again.
 
+On macOS, faiss and torch each load their own OpenMP runtime. To keep that from crashing,
+`mpr` runs single-threaded there (`OMP_NUM_THREADS=1`), which makes CLIP encoding slower.
+You can try `OMP_NUM_THREADS=4 make real` for speed, and go back to the default if it
+segfaults.
+
 Local model instead of OpenAI:
 
 ```bash

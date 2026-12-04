@@ -79,6 +79,13 @@ class HashEncoder:
         return normalize(np.stack(rows) @ self._proj)
 
 
+def _from_pretrained(cls, name: str, **kwargs):
+    try:
+        return cls.from_pretrained(name, local_files_only=True, **kwargs)
+    except OSError:  # not cached yet
+        return cls.from_pretrained(name, **kwargs)
+
+
 class ClipEncoder:
     def __init__(self, model_name: str = CLIP_DEFAULT, device: str | None = None):
         try:
@@ -92,8 +99,16 @@ class ClipEncoder:
         self.device = (
             device or os.getenv("MPR_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
         )
-        self.processor = CLIPProcessor.from_pretrained(model_name)
-        self.model = CLIPModel.from_pretrained(model_name).to(self.device).eval()
+        # openai/clip-vit-base-patch32 ships pytorch_model.bin only. Loaded online,
+        # transformers also starts a background thread that downloads a converted
+        # safetensors file from a PR branch (and keeps the process alive until it is done).
+        # So: the local cache first, the network only for the very first download.
+        self.processor = _from_pretrained(CLIPProcessor, model_name)
+        try:
+            model = _from_pretrained(CLIPModel, model_name, use_safetensors=False)
+        except OSError:  # a model that only has safetensors
+            model = _from_pretrained(CLIPModel, model_name)
+        self.model = model.to(self.device).eval()
         self.dim = int(self.model.config.projection_dim)
         self.max_tokens = int(self.model.config.text_config.max_position_embeddings)
         self.name = f"clip:{model_name}"
